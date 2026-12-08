@@ -32,9 +32,9 @@ python3 /absolute/path/pingcode-workflow-mcp/scripts/install_hooks.py claude-cod
 
 按宿主要求启用并信任后，打开一个新会话，通过宿主终端工具运行 `echo pingcode-workflow-probe` 验证拒绝提示，再验证正常本地命令和已绑定项目的只读刷新。安装和信任属于不同步骤。
 
-Codex 的 `UserPromptSubmit` 只登记匹配当前批次的确认行，覆盖工具包装层未传递单独 `PreToolUse` 事件的 MCP 调用。MCP 执行前重新核对宿主会话的最新用户消息。Codex 和 Claude Code 的 `PreToolUse` 继续校验原生工具事件并保护推送入口。执行器逐项核实签名、顺序、已确认内容和有效期。
+Codex 的 `UserPromptSubmit` 只登记匹配当前 PingCode 写入批次的确认行，覆盖工具包装层未传递单独 `PreToolUse` 事件的 MCP 调用。MCP 执行前重新核对宿主会话的最新用户消息。Codex 和 Claude Code 的 `PreToolUse` 校验 PingCode 写入工具事件。执行器逐项核实签名、顺序、已确认内容和有效期。
 
-推送前展示 Git 远端、目标分支和完整提交 ID。使用独立命令 `git push <远端名> <完整提交ID>:refs/heads/<分支>`，并请用户回复写前检查给出的确认行。发布前用真实测试对象验收读取、确认、写入和回执。Git 提交沿用宿主及项目的待办验收流程。
+发布前用真实测试对象验收读取、确认、写入和回执。Git 提交、推送和 GitHub Release 沿用项目自身的交付流程。
 
 会话内确认依赖宿主提供会话记录。MCP 能读却提示批次缺少确认时，检查写入相关 Hook 是否已登记并受信任。更新后使用重新加载服务的会话。宿主缺少可核实的会话记录时，写入会被拦截。
 

@@ -211,32 +211,14 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(result["status"], "verified")
             self.assertEqual(result["receipts"][0]["write_hook"], "passed")
 
-    def test_push_requires_exact_commit_destination_confirmation(self):
-        host = "codex"
-        session = "b23b8038-ef14-4c2e-8d35-1bb684938bc1"
-        head = "a" * 40
-        transcript = self.root / f"{session}.jsonl"
-        event = {"hook_event_name": "PreToolUse", "cwd": str(self.root), "session_id": session,
-                 "transcript_path": str(transcript), "tool_name": "Bash",
-                 "tool_input": {"command": f"git push origin {head}:refs/heads/main"}}
+    def test_git_push_and_release_do_not_require_pingcode_confirmation(self):
         (self.root / ".git").mkdir()
-        transcript.touch()
-
-        def git(command, **kwargs):
-            values = {"rev-parse": head, "check-ref-format": "", "remote": "https://example.invalid/repo"}
-            return subprocess.CompletedProcess(command, 0, values[command[3]], "")
-
-        with patch.object(hooks.subprocess, "run", side_effect=git):
-            blocked = hooks.handle(host, event, self.engine.home)
-            reason = blocked["hookSpecificOutput"]["permissionDecisionReason"]
-            confirmation = "确认 Git 推送 " + reason.rsplit(" ", 1)[1]
-            row = {"type": "response_item", "payload": {"type": "message", "role": "user",
-                   "content": [{"type": "input_text", "text": confirmation}]}}
-            transcript.write_text(json.dumps(row) + "\n")
-            self.assertEqual(hooks.handle(host, event, self.engine.home), {})
-            self.assertEqual(hooks.handle(host, event, self.engine.home)["hookSpecificOutput"]["permissionDecision"], "deny")
-            combined = {**event, "tool_input": {"command": event["tool_input"]["command"] + " | cat"}}
-            self.assertEqual(hooks.handle(host, combined, self.engine.home)["hookSpecificOutput"]["permissionDecision"], "deny")
+        for host in ("codex", "claude-code"):
+            for command in ("git push origin main", "gh release create v0.2.0 dist/package.zip"):
+                with self.subTest(host=host, command=command):
+                    event = {"hook_event_name": "PreToolUse", "cwd": str(self.root), "session_id": "session",
+                             "tool_name": "Bash", "tool_input": {"command": command}}
+                    self.assertEqual(hooks.handle(host, event, self.engine.home), {})
 
     def test_per_write_hook_can_stop_remaining_batch(self):
         plan = self.engine.prepare([

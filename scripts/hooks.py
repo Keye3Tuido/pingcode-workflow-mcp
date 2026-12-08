@@ -4,7 +4,6 @@ import argparse
 import json
 import re
 import shlex
-import subprocess
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
@@ -59,51 +58,6 @@ def authorize_apply(host, session, root, home, args, transport, transcript):
     return {}
 
 
-PUBLISH_COMMAND = re.compile(
-    r"(?:^|[\s/])(?:git(?:[ \t]+-[^;&|\n]*?)?[ \t]+push|"
-    r"gh[ \t]+release[ \t]+(?:create|edit|upload|delete|delete-asset))\b"
-)
-SIMPLE_PUSH = re.compile(
-    r"git[ \t]+push[ \t]+([a-zA-Z0-9_.][a-zA-Z0-9_.-]*)[ \t]+"
-    r"([a-f0-9]{40}|[a-f0-9]{64}):refs/heads/([a-zA-Z0-9_./-]+)"
-)
-
-
-def authorize_publish(host, session, root, home, command, transcript):
-    match = SIMPLE_PUSH.fullmatch(command.strip())
-    if not match:
-        return deny("请使用单独的 git push <远端名> <完整提交ID>:refs/heads/<分支>。其他推送或发布操作请由用户在终端执行。")
-    remote, commit, branch = match.groups()
-    ref = f"refs/heads/{branch}"
-
-    def git(*args):
-        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
-                              timeout=1, check=True).stdout.strip()
-
-    try:
-        head = git("rev-parse", "--verify", "HEAD")
-        if commit != head:
-            return deny("推送的提交 ID 须匹配当前 HEAD，请重新核对。")
-        git("check-ref-format", ref)
-        destination = git("remote", "get-url", "--push", "--all", remote)
-        if "\n" in destination:
-            return deny("推送远端配置了多个地址，请由用户在终端核对并执行。")
-        approval = digest([str(root), session, remote, ref, head, destination])[:12]
-        expected = f"确认 Git 推送 {approval}"
-        prompt = latest_user_message(host, transcript, session)
-        if prompt != expected:
-            return deny(f"请先展示远端 {remote}、目标 {ref} 和提交 {head}，并让用户单独回复：{expected}")
-        core = Workflow(root, home, host, session)
-        with core.transaction() as state:
-            used = state.setdefault("push_confirmations", [])
-            if approval in used:
-                return deny("此推送确认已经使用。请检查远端分支是否已更新。")
-            used.append(approval)
-        return {}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return deny("无法核对推送目标或会话确认。")
-
-
 def handle(host, event, home):
     if host == "codex" and event.get("hook_event_name") == "UserPromptSubmit":
         prompt, session = event.get("prompt"), event.get("session_id")
@@ -139,12 +93,6 @@ def handle(host, event, home):
         return deny(str(error))
     if shell_args is not None:
         return authorize_apply(host, session, root, home, shell_args, "cli", transcript)
-    if PUBLISH_COMMAND.search(command):
-        for candidate in (execution_root, *execution_root.parents):
-            if (candidate / ".git").exists():
-                if root == candidate or (candidate / "AGENTS.md").is_file() and (candidate / "scripts" / "hooks.py").is_file():
-                    return authorize_publish(host, session, candidate, home, command, transcript)
-                break
     if root is None:
         return {}
     if protected_command(command):
