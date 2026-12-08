@@ -82,6 +82,11 @@ if not path.exists():
         print("HTTP 404 simulated", file=sys.stderr)
     sys.exit(1)
 record = json.loads(path.read_text())
+if resource == "testcase" and action == "get" and (directory / "testcase-readback-error").exists():
+    if (directory / "writes.log").exists():
+        print('Error: API returned error status 503: {"code":"READBACK_UNAVAILABLE","request_id":"req-testcase"}',
+              file=sys.stderr)
+        sys.exit(1)
 if resource == "space" and action == "delete":
     assert "--data" not in args
     (directory / ("deleted-space-" + ident + ".json")).write_text(json.dumps({**record, "is_deleted": 1}))
@@ -91,6 +96,9 @@ if resource == "space" and action == "delete":
     sys.exit(0)
 if action in {"update", "update-content"}:
     payload = json.load(sys.stdin)
+    if resource == "testcase":
+        assert all("group_id" not in step and "expected_value" not in step for step in payload["steps"])
+        payload["steps"] = [{"group_id": None, "expected_value": None, **step} for step in payload["steps"]]
     with (directory / "writes.log").open("a") as writes:
         writes.write(resource + "\n")
     record.update(payload)
@@ -121,6 +129,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             ("workitem", "w1", {"title": "Before", "project": {"id": "p1"}}),
             ("project", "p1", {"name": "Project"}),
             ("idea", "i1", {"title": "Idea"}),
+            ("testcase", "case1", {"title": "Case", "steps": []}),
             ("release", "r1", {"name": "Release"}),
             ("space", "s1", {"name": "Team Wiki"}),
             ("space", "old-space", {"name": "Old temporary space", "scope_id": "owner", "scope_type": "user",
@@ -135,7 +144,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             "base_url": "https://example.invalid",
             "watch": {"workitem": ["w1", "missing"]},
             "targets": {"workitem": ["w1"], "idea": ["i1"], "release": ["r1"], "wiki-content": ["k1"],
-                        "wiki-space": ["old-space"]},
+                        "wiki-space": ["old-space"], "testcase": ["case1"]},
             "parents": {"wiki-page": ["s1"]},
             "contexts": {"feature": {"workitem": ["w1"], "idea": ["i1"], "release": ["r1"], "wiki-page": ["k1"]}},
         }))
@@ -158,6 +167,20 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             event = {"type": "user", "sessionId": session,
                      "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
         transcript.write_text(json.dumps(event) + "\n")
+
+    async def test_invalid_testcase_steps_stop_at_mcp_preview(self):
+        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
+        async with stdio_client(params) as (incoming, outgoing):
+            async with ClientSession(incoming, outgoing) as client:
+                await client.initialize()
+                result = await client.call_tool("prepare_changes", {
+                    "project": str(self.project), "session_id": "invalid-steps", "host": "codex",
+                    "changes": [{"kind": "testcase", "action": "update", "id": "case1",
+                                 "data": {"steps": [{"step_id": "step1", "is_group": "false"}]}}],
+                })
+                self.assertTrue(result.isError)
+                self.assertIn("steps[0].is_group", result.content[0].text)
+                self.assertFalse((self.store / "writes.log").exists())
 
     async def test_unbound_read_resolves_explicit_scope(self):
         params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
@@ -367,6 +390,40 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.structuredContent["receipts"][0]["write_hook"], "passed")
             self.assertTrue((await client.call_tool("apply_changes", args)).isError)
             self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["workitem"])
+
+    async def test_testcase_write_and_failed_readback_recovery_through_mcp(self):
+        session = str(uuid4())
+        transcript = self.directory / f"{session}.jsonl"
+        base = {"project": str(self.project), "session_id": session, "host": "codex"}
+        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
+
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            step = {"step_id": "5cdca524cade3a112b063072", "description": "Open the game",
+                    "is_group": False}
+            plan = (await client.call_tool("prepare_changes", {**base, "changes": [{
+                "kind": "testcase", "action": "update", "id": "case1",
+                "data": {"steps": [{**step, "group_id": None, "expected_value": None}]},
+            }]})).structuredContent
+            self.assertEqual(plan["operations"][0]["data"]["steps"], [step])
+            self.confirmation("codex", session, transcript, plan["confirmation"])
+            self.event("codex", "UserPromptSubmit", session, prompt=plan["confirmation"],
+                       transcript_path=str(transcript))
+            fault = self.store / "testcase-readback-error"
+            fault.touch()
+            args = {**base, "batch_id": plan["id"]}
+            result = (await client.call_tool("apply_changes", args)).structuredContent
+            self.assertEqual(result["status"], "sent")
+            receipt = result["receipts"][0]
+            self.assertEqual(receipt["http_status"], 503)
+            self.assertEqual(receipt["api_code"], "READBACK_UNAVAILABLE")
+            self.assertEqual(receipt["request_id"], "req-testcase")
+            self.assertEqual(receipt["write_hook"], "passed")
+            fault.unlink()
+            batch = (await client.call_tool("reconcile_batch", args)).structuredContent["batches"][0]
+            self.assertEqual(batch["status"], "verified")
+            self.assertNotIn("http_status", batch["receipts"][0])
+            self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["testcase"])
 
     async def test_confirmed_wiki_page_creation_reads_back_metadata_and_markdown(self):
         session = str(uuid4())

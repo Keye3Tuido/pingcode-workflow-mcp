@@ -72,7 +72,9 @@ claude mcp add --scope user pingcode_workflow_mcp -- uv run --script /absolute/p
 
 同一任务只准备一份预览。将实际变更逐项列清，然后直接附上工具返回的复制块。用户仅确认其中一部分时，生成只含该部分的新批次。已授权动作依次执行，故障时停止后续写入，显示未尝试目标。升级到新确认格式后，使用旧格式的待确认批次需要重新预览。
 
-写入返回 HTTP 401 或 403 时，回执标记为 `rejected`，附 HTTP 状态。回读已发送的动作后，仍有未执行动作的批次标记为 `partial`。如果进程在发送请求前中断，`reconcile_batch` 会标记为 `interrupted`，并将该动作列回 `unattempted`。两种批次都显示在同一会话的 `bootstrap.pending` 中。核对 `receipts` 和 `unattempted`，普通批次需要为剩余动作重新预览和确认。
+写入返回 HTTP 400、401 或 403 时，回执标记为 `rejected`。回执包含 HTTP 状态，并在 PingCode 提供可用 JSON 错误信息时记录错误码、请求 ID 和经过筛选的错误消息。回读已发送的动作后，仍有未执行动作的批次标记为 `partial`。如果进程在发送请求前中断，`reconcile_batch` 会标记为 `interrupted`，并将该动作列回 `unattempted`。两种批次都显示在同一会话的 `bootstrap.pending` 中。核对 `receipts` 和 `unattempted`，普通批次需要为剩余动作重新预览和确认。
+
+创建或更新测试用例时，按 PingCode 用例 API 将 `steps` 作为完整数组提交。省略整个字段会保留原步骤，显式提交空数组表示清空。预览前检查步骤字段名称及类型、重复 ID 和分组引用，省略空的 `group_id` 和 `expected_value`。写前比较和写后回读均将这两个字段的缺失与空值视为等价，同时校验实际分组和步骤顺序。写入成功后若回读返回 HTTP 错误，`sent` 回执也会保留可用诊断，可用 `reconcile_batch` 重新回读。
 
 创建或评论请求可能送达但回执丢失。没有远端回执 ID 时，`reconcile_batch` 保留 `unknown` 并提示先核对远端记录，避免重复创建或发评论。
 

@@ -25,14 +25,52 @@ class WorkflowError(Exception):
 
 
 class PingCodeHTTPError(WorkflowError):
-    def __init__(self, status, code=None):
+    def __init__(self, status, code=None, message=None, request_id=None):
         self.status = status
         self.code = code
+        self.api_message = message
+        self.request_id = request_id
         hint = {
+            400: "请核对请求字段及服务端诊断。",
             401: "请用 authorization_guide 核对令牌授权并重新登录。",
             403: "请核对令牌权限和当前账号在目标项目或空间的角色。不要改用 CLI 或网页重试同一写入。",
         }.get(status, "请核对对象及权限。")
         super().__init__(f"PingCode CLI 调用失败，HTTP {status}。{hint}")
+
+    @classmethod
+    def from_stderr(cls, stderr):
+        match = re.search(r"(?:HTTP\s+|status[ =:]+)([45]\d\d)\b", stderr, re.I)
+        if not match:
+            return None
+        status = int(match[1])
+        tail = stderr[match.end():].lstrip(": \t\r\n")
+        payload = {}
+        if tail.startswith("{"):
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(tail)
+                payload = parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                pass
+        code = payload.get("code")
+        code = str(code) if isinstance(code, (str, int)) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(code)) else None
+        request_id = payload.get("request_id") or payload.get("requestId")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id):
+            request_id = None
+        message = payload.get("message")
+        if isinstance(message, str):
+            message = " ".join(message.split())
+            if not message or re.search(r"authorization|bearer|token|password|secret|api[_ -]?key|cookie|https?://",
+                                        message, re.I):
+                message = None
+            else:
+                message = message[:500]
+        else:
+            message = None
+        return cls(status, code, message, request_id)
+
+    def diagnostics(self):
+        values = {"api_code": self.code, "api_message": self.api_message, "request_id": self.request_id}
+        return {"http_status": self.status, **{key: value for key, value in values.items() if value is not None}}
 
 
 @dataclass(frozen=True)
@@ -143,6 +181,62 @@ def old_value(record, key):
         return record[key]
     ref = record.get(key[:-3]) if key.endswith("_id") else None
     return ref.get("id") if isinstance(ref, dict) else None
+
+
+def testcase_steps(steps):
+    if not isinstance(steps, list):
+        return steps
+    normalized = []
+    for step in steps:
+        if isinstance(step, dict):
+            step = {key: value for key, value in step.items()
+                    if key not in {"group_id", "expected_value"} or value is not None}
+        normalized.append(step)
+    return normalized
+
+
+def testcase_payload(data):
+    for field in ("title", "description", "precondition"):
+        if field in data and (not isinstance(data[field], str) or (field == "title" and not data[field].strip())):
+            raise WorkflowError(f"测试用例 {field} 需要有效文本。")
+    if "steps" not in data:
+        return data
+    steps = data["steps"]
+    if not isinstance(steps, list):
+        raise WorkflowError("测试用例 steps 必须是数组。")
+    seen = set()
+    groups = set()
+    allowed_fields = {"step_id", "description", "expected_value", "is_group", "group_id"}
+    for index, step in enumerate(steps):
+        prefix = f"steps[{index}]"
+        if not isinstance(step, dict):
+            raise WorkflowError(f"测试用例 {prefix} 必须是对象。")
+        for field in sorted(step.keys() - allowed_fields):
+            raise WorkflowError(f"测试用例 {prefix}.{field} 是未开放的写入字段。")
+        if "step_id" in step:
+            step_id = step["step_id"]
+            if not isinstance(step_id, str) or not step_id.strip() or step_id in seen:
+                raise WorkflowError(f"测试用例 {prefix}.step_id 需要非空且唯一的字符串。")
+            seen.add(step_id)
+            if step.get("is_group") is True:
+                groups.add(step_id)
+        if "is_group" in step and type(step["is_group"]) is not bool:
+            raise WorkflowError(f"测试用例 {prefix}.is_group 必须是布尔值。")
+        if "description" in step and not isinstance(step["description"], str):
+            raise WorkflowError(f"测试用例 {prefix}.description 必须是字符串。")
+        if step.get("expected_value") is not None and not isinstance(step["expected_value"], str):
+            raise WorkflowError(f"测试用例 {prefix}.expected_value 必须是字符串。")
+    for index, step in enumerate(steps):
+        group = step.get("group_id")
+        if group is not None and (not isinstance(group, str) or group not in groups or step.get("is_group") is True):
+            raise WorkflowError(f"测试用例 steps[{index}].group_id 必须指向本次步骤数组中的分组。")
+    return {**data, "steps": testcase_steps(steps)}
+
+
+def comparable_fields(kind, fields):
+    if kind == "testcase" and "steps" in fields:
+        return {**fields, "steps": testcase_steps(fields["steps"])}
+    return fields
 
 
 def bound_root(path, home):
@@ -305,10 +399,9 @@ class Workflow:
         if result.returncode:
             if "No saved login" in result.stderr:
                 raise WorkflowError("当前 API 地址尚未登录。请打开 MCP authorization_guide，按清单授权后在终端运行 pc login。")
-            codes = re.findall(r"(?:HTTP\s+|status[ =:]+)([45]\d\d)", result.stderr, re.I)
-            if codes:
-                api_code = re.search(r'"code"\s*:\s*"(\d+)"', result.stderr)
-                raise PingCodeHTTPError(int(codes[0]), api_code.group(1) if api_code else None)
+            error = PingCodeHTTPError.from_stderr(result.stderr)
+            if error:
+                raise error
             raise WorkflowError("PingCode CLI 调用失败。请核对登录和权限，可调用 MCP authorization_guide 查看勾选清单。")
         if args[:3] in (["pjm", "workitem", "delete"], ["wiki", "space", "delete"]) and not result.stdout.strip():
             return None
@@ -664,6 +757,8 @@ class Workflow:
                    "comment": "content" if resource.comment else ""}[action]
         if not set(data) <= set(allowed.split()) or len(canonical(data).encode()) > 256_000:
             raise WorkflowError("请求包含未开放字段或数据超过 256 KB。")
+        if kind == "testcase" and action in {"create", "update"}:
+            data = testcase_payload(data)
         if kind == "wiki-space" and action == "create":
             name, identifier = data.get("name"), data.get("identifier")
             if (ident is not None or data.get("scope_type") != "user" or data.get("visibility") != "private"
@@ -760,7 +855,7 @@ class Workflow:
                 before["format_type"] = format_type
             if "state_id" in data and kind in STATE_MODULES:
                 self.validate_transition(kind, current, data["state_id"], config)
-        if action == "update" and before == data:
+        if action == "update" and comparable_fields(kind, before) == data:
             return None
         return {"kind": kind, "action": action, "id": ident, "data": data, "before": before}
 
@@ -950,8 +1045,9 @@ class Workflow:
 
     @staticmethod
     def write_failure(receipt, error):
-        if isinstance(error, PingCodeHTTPError) and error.status in {401, 403}:
-            return {**receipt, "status": "rejected", "http_status": error.status, "reason": str(error)}
+        if isinstance(error, PingCodeHTTPError):
+            status = "rejected" if error.status in {400, 401, 403} else "unknown"
+            return {**receipt, "status": status, **error.diagnostics(), "reason": str(error)}
         return {**receipt, "status": "unknown", "reason": str(error)}
 
     def execute(self, batch_id, index, item, body):
@@ -971,7 +1067,9 @@ class Workflow:
             return {**receipt, "status": "conflict", "reason": str(error)}
         if prepared is None:
             return {**receipt, "status": "no_change"}
-        if prepared["before"] != item["before"]:
+        if prepared["data"] != data:
+            return {**receipt, "status": "conflict", "reason": "请求字段与原确认批次不同，请重新预览和确认。"}
+        if comparable_fields(kind, prepared["before"]) != comparable_fields(kind, item["before"]):
             return {**receipt, "status": "conflict", "reason": "远端字段已修改。"}
         resource = RESOURCES[kind]
         if action == "comment":
@@ -1008,7 +1106,8 @@ class Workflow:
             link = response.get("html_url")
             return {**receipt, "status": "verified", **({"url": link} if isinstance(link, str) else {})}
         except WorkflowError as error:
-            return {**sent, "reason": str(error)}
+            diagnostics = error.diagnostics() if isinstance(error, PingCodeHTTPError) else {}
+            return {**sent, **diagnostics, "reason": str(error)}
 
     def resolve_created(self, batch_id, index, item):
         source = item.get("from_operation")
@@ -1074,6 +1173,9 @@ class Workflow:
                 response = self.latest_test_result(ident, response)
         if "release_ids" in fields and isinstance(response, dict):
             response = {**response, "release_ids": sorted(release_ids(response))}
+        if kind == "testcase" and "steps" in fields and isinstance(response, dict):
+            fields = comparable_fields(kind, fields)
+            response = comparable_fields(kind, response)
         if not isinstance(response, dict) or not all(old_value(response, key) == value
                                                     for key, value in fields.items()):
             raise WorkflowError("远端回读未匹配预期值。")
@@ -1124,7 +1226,8 @@ class Workflow:
                 saved = state["batches"][batch_id]
                 if saved["receipts"][index] == entry:
                     verified = {**entry, "status": "verified"}
-                    verified.pop("reason", None)
+                    for key in ("reason", "http_status", "api_code", "api_message", "request_id"):
+                        verified.pop(key, None)
                     saved["receipts"][index] = verified
                     if index == len(saved["receipts"]) - 1:
                         saved["status"] = "partial" if self.unattempted(saved) else "verified"

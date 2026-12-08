@@ -44,6 +44,32 @@ class WorkflowTests(unittest.TestCase):
         self.remote["title"] = "changed"
         self.assertEqual(len(self.engine.refresh()["changes"]), 2)
 
+    def test_cli_validation_error_retains_api_diagnostics_in_receipt(self):
+        result = subprocess.CompletedProcess([], 1, "", 'Error: API returned error status 400: '
+            '{"code":123456,"message":"steps[2].step_id has invalid format",'
+            '"request_id":"req-123","access_token":"secret-token-1234"}')
+        with patch.object(workflow.subprocess, "run", return_value=result):
+            with self.assertRaises(workflow.PingCodeHTTPError) as failure:
+                workflow.Workflow.pc(self.engine, ["testhub", "testcase", "update", "case1"])
+        receipt = self.engine.write_failure({}, failure.exception)
+        self.assertEqual(receipt["http_status"], 400)
+        self.assertEqual(receipt["api_code"], "123456")
+        self.assertEqual(receipt["api_message"], "steps[2].step_id has invalid format")
+        self.assertEqual(receipt["request_id"], "req-123")
+        self.assertNotIn("secret-token-1234", json.dumps(receipt))
+
+    def test_cli_diagnostics_does_not_keep_unstructured_body_or_echoed_credentials(self):
+        for body in ("<html>private proxy body</html>",
+                     '{"message":"Authorization: Bearer secret-token-1234"}'):
+            result = subprocess.CompletedProcess([], 1, "", "Error: API returned error status 400: " + body)
+            with patch.object(workflow.subprocess, "run", return_value=result):
+                with self.assertRaises(workflow.PingCodeHTTPError) as failure:
+                    workflow.Workflow.pc(self.engine, ["testhub", "testcase", "update", "case1"])
+            receipt = self.engine.write_failure({}, failure.exception)
+            self.assertEqual(receipt["http_status"], 400)
+            self.assertNotIn("api_message", receipt)
+            self.assertNotIn("secret-token-1234", json.dumps(receipt))
+
     def test_context_reads_allow_a_slow_work_item(self):
         def read(args, payload=None, timeout=12):
             if timeout < 9:
@@ -273,6 +299,141 @@ class WorkflowTests(unittest.TestCase):
             self.engine.confirm(preview["confirmation"])
             self.assertEqual(self.engine.apply(preview["id"])["status"], "verified")
 
+    def test_testcase_steps_round_trip_with_ungrouped_step(self):
+        config = self.engine.config()
+        config["parents"]["testcase"] = ["library1"]
+        config["targets"]["testcase"] = ["case1"]
+        self.engine.bind(config)
+        steps = [
+            {"step_id": "step1", "description": "Open the game", "is_group": False,
+             "expected_value": "The game opens", "group_id": None},
+            {"step_id": "group1", "description": "Regression checks", "is_group": True, "expected_value": None},
+            {"step_id": "step2", "description": "Start a run", "is_group": False,
+             "expected_value": "The level starts", "group_id": "group1"},
+        ]
+        records = {"case1": {"id": "case1", "title": "Original", "steps": []}}
+
+        def pc(args, payload=None, **kwargs):
+            if args[:3] == ["testhub", "library", "get"]:
+                return {"id": "library1"}
+            action = args[2]
+            if action == "get":
+                return records[args[3]].copy()
+            self.assertNotIn("group_id", payload["steps"][0])
+            self.assertNotIn("expected_value", payload["steps"][1])
+            self.assertEqual(payload["steps"][2]["group_id"], "group1")
+            ident = "case2" if action == "create" else args[3]
+            record = records.setdefault(ident, {"id": ident, "library": {"id": "library1"}})
+            record.update(payload)
+            record["steps"] = [{"group_id": None, **step} for step in payload["steps"]]
+            record["steps"][1]["expected_value"] = None
+            return record.copy()
+
+        changes = [
+            {"kind": "testcase", "action": "update", "id": "case1", "data": {"steps": steps}},
+            {"kind": "testcase", "action": "create", "data": {
+                "library_id": "library1", "title": "New case", "steps": steps}},
+        ]
+        with patch.object(self.engine, "pc", side_effect=pc):
+            preview = self.engine.prepare(changes)
+            self.assertNotIn("group_id", preview["operations"][0]["data"]["steps"][0])
+            self.engine.confirm(preview["confirmation"])
+            self.assertEqual(self.engine.apply(preview["id"])["status"], "verified")
+
+            self.assertEqual(self.engine.prepare(changes[:1])["status"], "no_change")
+
+            records["case1"]["steps"][2]["group_id"] = "another-group"
+            with self.assertRaisesRegex(workflow.WorkflowError, "远端回读未匹配预期值"):
+                self.engine.verify(preview["operations"][0], "case1")
+
+    def test_testcase_rejects_invalid_requests_before_calling_cli(self):
+        group = {"step_id": "group1", "is_group": True, "description": "Checks"}
+        step = {"step_id": "step1", "is_group": False, "description": "Start"}
+        bad_fields = [
+            ({"steps": None}, "steps"),
+            ({"steps": [42]}, "steps[0]"),
+            ({"steps": [{**step, "expectedValue": "Start"}]}, "steps[0].expectedValue"),
+            ({"steps": [{**step, "step_id": 42}]}, "step_id"),
+            ({"steps": [{**step, "is_group": "false"}]}, "is_group"),
+            ({"steps": [{**step, "description": ["Start"]}]}, "description"),
+            ({"steps": [{**step, "expected_value": 42}]}, "expected_value"),
+            ({"steps": [{**step, "group_id": 42}]}, "group_id"),
+            ({"steps": [step, step]}, "step_id"),
+            ({"steps": [step, {**group, "group_id": "step1"}]}, "group_id"),
+            ({"steps": [{**step, "group_id": "missing"}]}, "group_id"),
+            ({"steps": [group, {**step, "group_id": ""}]}, "group_id"),
+            ({"title": "   "}, "title"),
+            ({"precondition": {}}, "precondition"),
+        ]
+        for data, field in bad_fields:
+            with self.subTest(data=data):
+                with self.assertRaises(workflow.WorkflowError) as error:
+                    self.engine.prepare({"kind": "testcase", "action": "update", "id": "case1",
+                                         "data": data})
+                self.assertIn(field, str(error.exception))
+        self.mock_pc.assert_not_called()
+
+    def test_testcase_explicit_empty_steps_replace_the_whole_list(self):
+        config = self.engine.config()
+        config["targets"]["testcase"] = ["case1"]
+        self.engine.bind(config)
+        record = {"id": "case1", "steps": [
+            {"step_id": "5cdca524cade3a112b063072", "description": "Start", "is_group": False},
+        ]}
+
+        def pc(args, payload=None, **kwargs):
+            if args[2] == "update":
+                self.assertEqual(payload, {"steps": []})
+                record.update(payload)
+            return record.copy()
+
+        with patch.object(self.engine, "pc", side_effect=pc):
+            plan = self.engine.prepare({"kind": "testcase", "action": "update", "id": "case1",
+                                        "data": {"steps": []}})
+            self.assertEqual(len(plan["operations"][0]["before"]["steps"]), 1)
+            self.assertTrue(self.engine.confirm(plan["confirmation"]))
+            self.assertEqual(self.engine.apply(plan["id"])["status"], "verified")
+            self.assertEqual(record["steps"], [])
+
+    def test_testcase_write_ignores_only_optional_null_representation_changes(self):
+        config = self.engine.config()
+        config["targets"]["testcase"] = ["case1"]
+        self.engine.bind(config)
+        for changed_description, expected_status in ((False, "verified"), (True, "conflict")):
+            with self.subTest(changed_description=changed_description):
+                old_step = {"step_id": "step1", "description": "Before", "is_group": False}
+                record = {"id": "case1", "steps": [{**old_step, "group_id": None, "expected_value": None}]}
+
+                def pc(args, payload=None, **kwargs):
+                    if payload is not None:
+                        record.update(payload)
+                    return record.copy()
+
+                with patch.object(self.engine, "pc", side_effect=pc) as mock_pc:
+                    plan = self.engine.prepare({"kind": "testcase", "action": "update", "id": "case1",
+                                                "data": {"steps": [{**old_step, "description": "After"}]}})
+                    self.assertTrue(self.engine.confirm(plan["confirmation"]))
+                    record["steps"] = [{**old_step, "description": "Concurrent edit"}] if changed_description else [old_step]
+                    result = self.engine.apply(plan["id"])
+                    self.assertEqual(result["status"], expected_status)
+                    self.assertEqual(sum(call.args[0][2] == "update" for call in mock_pc.call_args_list),
+                                     0 if changed_description else 1)
+
+    def test_testcase_preview_with_legacy_step_payload_requires_new_confirmation(self):
+        config = self.engine.config()
+        config["targets"]["testcase"] = ["case1"]
+        self.engine.bind(config)
+        changes = {"kind": "testcase", "action": "update", "id": "case1",
+                   "data": {"steps": [{"step_id": "step1", "is_group": False, "group_id": None}]}}
+        with patch.object(self.engine, "pc", return_value={"id": "case1", "steps": []}) as pc:
+            with patch.object(workflow, "testcase_steps", side_effect=lambda steps: steps):
+                preview = self.engine.prepare(changes)
+            self.engine.confirm(preview["confirmation"])
+            batch = self.engine.apply(preview["id"])
+            self.assertEqual(batch["status"], "conflict")
+            self.assertIn("重新预览", batch["receipts"][0]["reason"])
+            self.assertTrue(all(call.args[0][2] == "get" for call in pc.call_args_list))
+
     def test_raw_native_write_is_blocked_but_read_is_allowed(self):
         self.assertTrue(workflow.protected_command("pc pjm workitem update A --data @-"))
         self.assertTrue(workflow.protected_command("command /usr/local/bin/pc ship ticket create --data @-"))
@@ -381,14 +542,19 @@ class WorkflowTests(unittest.TestCase):
     def test_reconcile_recovers_readback_without_repeating_write(self):
         plan = self.plan()
         self.engine.confirm(plan["confirmation"])
-        pending = workflow.WorkflowError("readback unavailable")
+        pending = workflow.PingCodeHTTPError(503, "123456", "Readback unavailable", "req-123")
         with patch.object(self.engine, "verify", side_effect=pending):
             sent = self.engine.apply(plan["id"])
             self.assertEqual(sent["status"], "sent")
-            self.assertEqual(sent["receipts"][0]["reason"], "readback unavailable")
+            receipt = sent["receipts"][0]
+            self.assertEqual(receipt["http_status"], 503)
+            self.assertEqual(receipt["api_code"], "123456")
+            self.assertEqual(receipt["api_message"], "Readback unavailable")
+            self.assertEqual(receipt["request_id"], "req-123")
         result = self.engine.reconcile(plan["id"])
         self.assertEqual(result["batches"][0]["status"], "verified")
         self.assertNotIn("reason", result["batches"][0]["receipts"][0])
+        self.assertNotIn("http_status", result["batches"][0]["receipts"][0])
         writes = [call for call in self.mock_pc.call_args_list if "update" in call.args[0]]
         self.assertEqual(len(writes), 1)
 
