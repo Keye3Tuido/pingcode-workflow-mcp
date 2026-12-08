@@ -1,0 +1,43 @@
+{
+  "base_url": "https://open.pingcode.com",
+  "watch": {
+    "project": ["example-project-id"],
+    "workitem": ["EXAMPLE-42"],
+    "wiki-content": ["example-page-id"],
+    "testplan": ["example-testplan-id"],
+    "release": ["example-release-id"]
+  },
+  "lists": {
+    "workitem": ["example-project-id"],
+    "idea": ["example-product-id"],
+    "testrun": ["example-testplan-id"]
+  },
+  "comments": {
+    "workitem": ["example-workitem-internal-id"]
+  },
+  "contexts": {
+    "feature-42": {
+      "workitem": ["example-workitem-internal-id"],
+      "idea": ["example-idea-id"],
+      "release": ["example-release-id"],
+      "wiki-page": ["example-page-id"],
+      "testplan": ["example-testplan-id"]
+    }
+  },
+  "targets": {
+    "workitem": ["example-workitem-internal-id"],
+    "idea": ["example-idea-id"],
+    "release": ["example-release-id"],
+    "wiki-content": ["example-page-id"],
+    "testrun": ["example-testrun-internal-id"]
+  },
+  "parents": {
+    "workitem": ["example-project-id"],
+    "wiki-page": ["example-space-id"],
+    "testcase": ["example-library-id"]
+  },
+  "state_plans": {
+    "workitem:example-project-id:example-type-id": "example-workitem-state-plan-id",
+    "idea:example-product-id:default": "example-idea-state-plan-id"
+  }
+}
