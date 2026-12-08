@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shlex
 import shutil
 import subprocess
 import sys
@@ -131,9 +130,7 @@ CREATE_PARENTS = {"workitem": "project", "idea": "product", "ticket": "product",
                   "wiki-page": "wiki-space", "testcase": "test-library"}
 STATE_MODULES = {"workitem": ("pjm", "workitem", True),
                  "idea": ("ship", "idea", False), "ticket": ("ship", "ticket", False)}
-NATIVE_HOSTS = {"codex", "claude-code"}
-APPROVAL_VERSION = 4
-HOOK_TTL = 30
+APPROVAL_VERSION = 5
 CONFIRMATION = re.compile(r"确认 PingCode ([0-9a-f]{16}) ([0-9a-f]{12})")
 CONTEXT_LIMIT = 24
 CONTEXT_LINKS = {
@@ -257,125 +254,14 @@ def git_root(path):
     return Path(result.stdout.rstrip("\n")).resolve() if result.returncode == 0 else path
 
 
-def codex_transcript(path, session):
-    rollout = re.compile(rf"rollout-(\d{{4}}-\d\d-\d\dT\d\d-\d\d-\d\d)-{session}"
-                         r"(?:_[0-9a-fA-F-]{36})?\.jsonl")
-    match = rollout.fullmatch(path.name)
-    if match is None:
-        return path if not path.name.startswith("rollout-") and path.stem.endswith(session) else None
-
-    def belongs_to_session(candidate):
-        try:
-            with candidate.open("rb") as log:
-                row = json.loads(log.readline(2 * 1024 * 1024))
-        except (ValueError, OSError):
-            return False
-        if not isinstance(row, dict) or row.get("type") != "session_meta":
-            return False
-        meta = row.get("payload")
-        return (isinstance(meta, dict) and meta.get("id") == session
-                and meta.get("session_id", session) == session)
-
-    if not belongs_to_session(path):
-        return None
-    # Codex stores rollouts under YYYY/MM/DD. A confirmation can outlive its original date directory.
-    name_glob = f"rollout-*-{session}*.jsonl"
-    date_parts = match[1].split("T")[0].split("-")
-    if list(path.parent.parts[-3:]) == date_parts:
-        candidates = path.parents[3].glob(f"*/*/*/{name_glob}")
-    else:
-        candidates = path.parent.glob(name_glob)
-
-    latest, timestamp, ambiguous = path, match[1], False
-    for candidate in candidates:
-        segment = rollout.fullmatch(candidate.name)
-        if segment is None or candidate == path:
-            continue
-        if segment[1] > timestamp:
-            latest, timestamp, ambiguous = candidate, segment[1], False
-        elif segment[1] == timestamp:
-            ambiguous = True
-    if ambiguous or (latest != path and not belongs_to_session(latest)):
-        return None
-    return latest
-
-
-def latest_user_message(host, transcript, session):
-    if not isinstance(transcript, str):
-        return None
-    path = Path(transcript)
-    if not path.is_absolute() or not re.fullmatch(r"[0-9a-fA-F-]{36}", session):
-        return None
-    if host == "codex":
-        path = codex_transcript(path, session)
-        if path is None:
-            return None
-    elif not path.stem.endswith(session):
-        return None
-    with path.open("rb") as log:
-        end = log.seek(0, 2)
-        start = max(0, end - 2 * 1024 * 1024)
-        log.seek(start)
-        if start:
-            log.readline()
-        for line in reversed(log.read(end - log.tell()).splitlines()):
-            try:
-                row = json.loads(line)
-            except ValueError:
-                if host == "codex":
-                    return None
-                continue
-            if not isinstance(row, dict):
-                continue
-            if host == "codex":
-                message = row.get("payload", {})
-                if (row.get("type") != "response_item" or not isinstance(message, dict)
-                        or message.get("type") != "message" or message.get("role") != "user"):
-                    continue
-                text_type = "input_text"
-            else:
-                if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain")
-                        or row.get("isSynthetic") or row.get("sourceToolAssistantUUID")
-                        or row.get("sessionId") != session):
-                    continue
-                message = row.get("message", {})
-                if not isinstance(message, dict) or message.get("role") != "user":
-                    continue
-                text_type = "text"
-            content = message.get("content")
-            if host == "claude-code" and isinstance(content, str):
-                return content.strip()
-            if isinstance(content, list):
-                if host == "claude-code" and content and all(
-                    isinstance(part, dict) and part.get("type") == "tool_result" for part in content
-                ):
-                    continue
-                if len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == text_type:
-                    text = content[0].get("text")
-                    return text.strip() if isinstance(text, str) else None
-            return None
-    return None
-
-
 class Workflow:
-    def __init__(self, root, home, host, session, *, unbound_read=False, project_approval=False):
+    def __init__(self, root, home, *, unbound_read=False):
         self.root = Path(root).resolve()
         self.home = Path(home).expanduser()
-        self.host = host
-        self.session = session
         self.unbound_read = unbound_read
-        self.project_approval = project_approval
         self.project_dir = self.home / digest(str(self.root))[:24]
-        self.state = self.project_dir / ("approvals.json" if project_approval else digest([host, session])[:24] + ".json")
+        self.state = self.project_dir / "approvals.json"
         self.binding = self.project_dir / "binding.json"
-
-    def project_review(self):
-        return Workflow(self.root, self.home, "generic", None, project_approval=True)
-
-    def batch_workflow(self, batch_id):
-        review = self.project_review()
-        with review.transaction(save=False) as state:
-            return review if batch_id in state.get("batches", {}) else self
 
     @contextmanager
     def lock(self, name, blocking=True):
@@ -689,17 +575,13 @@ class Workflow:
             snapshot_path = self.project_dir / "snapshot.json"
             snapshot = json.loads(snapshot_path.read_text()) if snapshot_path.exists() else {}
             shared = snapshot.get("values", {}) if snapshot.get("config") == config_hash else {}
-            local = state.setdefault("snapshots", {})
-            if state.get("snapshot_config") != config_hash:
-                local.clear()
-                state["snapshot_config"] = config_hash
             for job, version, error in fetched:
                 key = "|".join(job)
                 if error:
                     errors.append({"resource": key, "error": error})
                     continue
                 seen = shared.get(key, {})
-                previous = local.get(key, seen.get("version"))
+                previous = seen.get("version")
                 if seen.get("started", 0) > started:
                     version = seen["version"]
                 else:
@@ -707,7 +589,6 @@ class Workflow:
                 if previous != version:
                     changes.append({"action": job[0], "kind": job[1], "id": job[2],
                                     "change": "new" if previous is None else "updated"})
-                local[key] = version
             atomic_json(snapshot_path, {"config": config_hash, "values": shared})
             result = {"changes": changes, "errors": errors, "pending": self.pending_batches(state, config_hash),
                       "checked": len(jobs), "cached": False,
@@ -718,7 +599,7 @@ class Workflow:
 
     @staticmethod
     def pending_batches(state, config_hash):
-        active = {"pending", "approved", "running", "checking", "sending", "unknown", "sent",
+        active = {"pending", "running", "checking", "sending", "unknown", "sent",
                   "partial", "interrupted"}
         batches = sorted(state.get("batches", {}).items(), key=lambda entry: entry[1].get("created_at", 0))
         pending = []
@@ -726,7 +607,7 @@ class Workflow:
             status = Workflow.batch_state(item)
             if status not in active:
                 continue
-            if status in {"pending", "approved"} and (
+            if status == "pending" and (
                 item["body"]["config"] != config_hash or item["body"].get("version") != APPROVAL_VERSION
                 or item["body"]["expires"] < time.time()
             ):
@@ -950,8 +831,7 @@ class Workflow:
         if len(set(targets)) != len(targets):
             raise WorkflowError("同一目标的更新字段请合并为一个动作。")
         batch_id = secrets.token_hex(8)
-        scope = {"approval_scope": "project"} if self.project_approval else {"host": self.host, "session": self.session}
-        body = {**scope, "operations": operations, "config": digest(config), "root": str(self.root),
+        body = {"approval_scope": "project", "operations": operations, "config": digest(config), "root": str(self.root),
                 "expires": int(time.time()) + TTL,
                 "version": APPROVAL_VERSION, "context": context}
         signature = digest(body)
@@ -967,53 +847,10 @@ class Workflow:
                 "expires": body["expires"], "base_url": config["base_url"], "context": context,
                 "operations": operations}
 
-    def confirm(self, prompt, source="user_prompt", transcript=None):
-        if self.project_approval or not isinstance(prompt, str):
-            return False
-        match = CONFIRMATION.fullmatch(prompt.strip())
-        if match is None:
-            return False
-        batch_id, short_hash = match.groups()
-        with self.transaction() as state:
-            plan = state.get("batches", {}).get(batch_id)
-            if not self.valid_plan(plan, "pending") or not plan["digest"].startswith(short_hash):
-                return False
-            plan["status"] = "approved"
-            plan["approval_source"] = source
-            if transcript is not None:
-                plan["confirmation_transcript"] = transcript
-        return True
-
-    def authorize_apply_hook(self, batch_id, transport, prompt):
-        with self.transaction() as state:
-            plan = state.get("batches", {}).get(batch_id)
-            resumable = self.can_resume_cleanup(plan)
-            awaiting_apply = ((self.valid_plan(plan, "approved") or resumable)
-                              and plan.get("approval_source") in {"transcript", "codex_prompt_hook"})
-            if (not (self.valid_plan(plan, "pending") or awaiting_apply)
-                    or prompt != f"确认 PingCode {batch_id} {plan['digest'][:12]}"):
-                raise WorkflowError("请先在同一会话发送完整的批次确认行。")
-            if not resumable:
-                plan["status"] = "approved"
-            plan["approval_source"] = "transcript"
-            plan["apply_hook"] = {"transport": transport, "until": time.time() + HOOK_TTL}
-
-    def review(self, batch_id):
-        if self.project_approval:
-            raise WorkflowError("请用 review_changes 在对话内审核该批次。")
-        if self.host != "generic" or not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise WorkflowError("请从用户自己的交互式终端审核此批次。")
-        preview = self.review_preview(batch_id)
-        print(json.dumps(preview, ensure_ascii=False, indent=2))
-        prompt = input("请核对以上变更。如同意，请输入上面完整的确认行。\n> ")
-        if not self.confirm(prompt, source="terminal"):
-            raise WorkflowError("没有收到匹配本批次的确认。")
-        return self.apply(batch_id)
-
     def review_preview(self, batch_id):
         with self.transaction(save=False) as state:
             plan = state.get("batches", {}).get(batch_id)
-            resume = self.project_approval and self.can_resume_cleanup(plan)
+            resume = self.can_resume_cleanup(plan)
             if not (resume or self.valid_plan(plan, "pending")):
                 raise WorkflowError("没有可审核的、在有效期内的批次。请先查看批次状态。")
             start = len(plan["receipts"]) if resume else 0
@@ -1025,23 +862,18 @@ class Workflow:
 
     def apply_dialog_confirmation(self, batch_id, prompt):
         match = CONFIRMATION.fullmatch(prompt.strip())
-        if not self.project_approval or match is None or match[1] != batch_id:
+        if match is None or match[1] != batch_id:
             raise WorkflowError("没有收到匹配本批次的对话确认。")
         with self.lock("execution", blocking=False):
-            return self.apply_approved(batch_id, "mcp_dialog", confirmation_digest=match[2])
+            return self.apply_approved(batch_id, match[2])
 
     def valid_plan(self, plan, status):
         return (plan is not None and plan["status"] == status and digest(plan["body"]) == plan["digest"]
                 and plan["body"].get("version") == APPROVAL_VERSION
-                and (plan["body"].get("approval_scope") == "project" if self.project_approval else
-                     plan["body"].get("host") == self.host and plan["body"].get("session") == self.session)
+                and plan["body"].get("approval_scope") == "project"
                 and plan["body"]["root"] == str(self.root)
                 and plan["body"]["config"] == digest(self.config())
                 and plan["body"]["expires"] >= time.time())
-
-    def apply(self, batch_id, transport="cli"):
-        with self.lock("execution", blocking=False):
-            return self.apply_approved(batch_id, transport)
 
     def can_resume_cleanup(self, plan):
         if (not plan or self.batch_state(plan) not in {"partial", "interrupted"}
@@ -1061,30 +893,14 @@ class Workflow:
                 return False
         return True
 
-    def apply_approved(self, batch_id, transport, confirmation_digest=None):
+    def apply_approved(self, batch_id, confirmation_digest):
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
             resume = self.can_resume_cleanup(plan)
-            if self.project_approval:
-                if (transport != "mcp_dialog" or not (resume or self.valid_plan(plan, "pending"))
-                        or confirmation_digest != plan["digest"][:12]):
-                    raise WorkflowError("批次确认不匹配、已处理或已过期。请先查看批次状态。")
-                plan["approval_source"] = "mcp_dialog"
-            elif not (resume or self.valid_plan(plan, "approved")):
-                raise WorkflowError("当前会话没有可执行的、在有效期内的确认。")
-            elif self.host in NATIVE_HOSTS:
-                permit = plan.get("apply_hook", {})
-                if self.host == "codex" and transport == "mcp" and plan.get("approval_source") == "codex_prompt_hook":
-                    expected = f"确认 PingCode {batch_id} {plan['digest'][:12]}"
-                    if latest_user_message(self.host, plan.get("confirmation_transcript"), self.session) != expected:
-                        raise WorkflowError("当前 Codex 会话最新消息与批次确认行不匹配。")
-                else:
-                    if (plan.get("approval_source") != "transcript" or permit.get("transport") != transport
-                            or permit.get("until", 0) < time.time()):
-                        raise WorkflowError("写入工具的 PreToolUse Hook 未生效。请检查宿主的 Hook 注册和信任。")
-                    del plan["apply_hook"]
-            elif self.host == "generic" and plan.get("approval_source") != "terminal":
-                raise WorkflowError("此批次需要用户在交互式终端确认。")
+            if (not (resume or self.valid_plan(plan, "pending"))
+                    or confirmation_digest != plan["digest"][:12]):
+                raise WorkflowError("批次确认不匹配、已处理或已过期。请先查看批次状态。")
+            plan["approval_source"] = "mcp_dialog"
             plan["status"] = "running"
             if not resume:
                 plan["receipts"] = []
@@ -1118,7 +934,7 @@ class Workflow:
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
             if (not self.valid_plan(plan, "checking")
-                    or (self.project_approval and plan.get("approval_source") != "mcp_dialog")):
+                    or plan.get("approval_source") != "mcp_dialog"):
                 raise WorkflowError("写前 Hook 无法核实已确认批次或其有效期。")
             body = plan["body"]
             if (index != len(plan["receipts"]) - 1 or body["operations"][index] != operation
@@ -1338,7 +1154,7 @@ class Workflow:
         with self.transaction(save=False) as state:
             batches = state.get("batches", {})
             if batch_id is not None and batch_id not in batches:
-                raise WorkflowError("未找到当前会话中的批次。")
+                raise WorkflowError("未找到当前项目中的批次。")
             keys = [batch_id] if batch_id else sorted(batches, key=lambda key: batches[key].get("created_at", 0))[-20:]
             rows = []
             for key in keys:
@@ -1346,54 +1162,6 @@ class Workflow:
                 rows.append({"id": key, "status": self.batch_state(plan), "receipts": plan.get("receipts", []),
                              "unattempted": self.unattempted(plan)})
             return {"batches": rows}
-
-
-READ_ACTIONS = {"get", "list", "search", "get-content", "list-versions", "get-version",
-                "list-for-project", "list-for-library", "list-for-product", "list-states",
-                "list-flows", "progress", "histories", "get-history"}
-
-
-def protected_command(command, api_host=""):
-    if not isinstance(command, str):
-        return False
-    if re.search(r"(?:^|[\s/])workflow\.py[\s\x27\x22].*\breview\b", command):
-        return True
-    network_command = re.search(r"\b(?:curl|wget|httpie|fetch)\b", command)
-    pingcode_network = network_command and ("pingcode" in command.lower() or (api_host and api_host in command.lower()))
-    if not pingcode_network and not re.search(r'(?<![\w.-])pc(?:["\x27]?\s|["\x27]?$)', command):
-        return False
-    try:
-        lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        words = list(lexer)
-    except ValueError:
-        return True
-    for position, word in enumerate(words):
-        executable = Path(word).name
-        if executable != "pc" and (not pingcode_network or executable not in {"curl", "wget", "httpie", "fetch"}):
-            continue
-        args = []
-        for value in words[position + 1:]:
-            if value and set(value) <= set(";&|()<>"):
-                break
-            args.append(value)
-        if executable != "pc":
-            if (executable == "curl" and len(args) == 1 and args[0].startswith("https://")):
-                continue
-            return True
-        if args and (args[0] in {"--version", "-V", "doctor", "whoami", "login"}
-                     or (len(args) <= 4 and args[-1] in {"--help", "-h"})):
-            continue
-        if len(args) >= 2 and args[0:2] == ["config", "get"]:
-            continue
-        if len(args) >= 2 and args[0] in {"comments", "attachments", "relations", "activities", "reviews",
-                                          "participants", "workload", "permission", "sections", "categories"}:
-            if args[1] in READ_ACTIONS:
-                continue
-        elif len(args) >= 3 and args[2] in READ_ACTIONS and not args[0].startswith("-"):
-            continue
-        return True
-    return False
 
 
 def default_home():
@@ -1412,14 +1180,9 @@ def release_ids(record):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path)
-    parser.add_argument("--session", required=True)
-    parser.add_argument("--host", default="generic")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("bind").add_argument("file", type=Path)
-    commands.add_parser("prepare").add_argument("file", type=Path)
-    commands.add_parser("apply").add_argument("batch")
     commands.add_parser("reconcile").add_argument("batch")
-    commands.add_parser("review").add_argument("batch")
     commands.add_parser("refresh")
     commands.add_parser("status")
     entry = commands.add_parser("get")
@@ -1440,13 +1203,12 @@ def main():
         root = args.root
     else:
         root = bound_root(directory, home) or (git_root(directory) if args.command == "bind" else directory)
-    core = Workflow(root, home, args.host, args.session)
+    core = Workflow(root, home)
     try:
-        if args.command in {"bind", "prepare"}:
-            body = json.loads(args.file.read_text())
-            result = core.bind(body) if args.command == "bind" else core.prepare(body)
-        elif args.command in {"apply", "reconcile", "review"}:
-            result = getattr(core, args.command)(args.batch)
+        if args.command == "bind":
+            result = core.bind(json.loads(args.file.read_text()))
+        elif args.command == "reconcile":
+            result = core.reconcile(args.batch)
         elif args.command == "get":
             result = core.read(args.kind, args.id)
         elif args.command == "list":

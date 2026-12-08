@@ -7,8 +7,6 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-import hooks
-import install_hooks
 import workflow
 
 
@@ -17,7 +15,7 @@ class WorkflowTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.engine = workflow.Workflow(self.root, self.root / "state", "test", "session")
+        self.engine = workflow.Workflow(self.root, self.root / "state")
         self.engine.bind({
             "base_url": "https://open.pingcode.com",
             "watch": {"wiki-page": ["page1"], "workitem": ["item1"]},
@@ -84,22 +82,23 @@ class WorkflowTests(unittest.TestCase):
     def test_exact_confirmation_is_required_and_consumed(self):
         plan = self.plan()
         batch = plan["id"]
+        for invalid in ("", "prefix " + plan["confirmation"], plan["confirmation"][:-12] + "0" * 12):
+            with self.assertRaises(workflow.WorkflowError):
+                self.engine.apply_dialog_confirmation(batch, invalid)
+        self.assertEqual(self.remote["title"], "old")
+        self.assertEqual(self.engine.apply_dialog_confirmation(batch, plan["confirmation"])["status"], "verified")
         with self.assertRaises(workflow.WorkflowError):
-            self.engine.apply(batch)
-        self.assertFalse(self.engine.confirm("prefix " + plan["confirmation"]))
-        self.assertTrue(self.engine.confirm(plan["confirmation"]))
-        self.assertEqual(self.engine.apply(batch)["status"], "verified")
-        with self.assertRaises(workflow.WorkflowError):
-            self.engine.apply(batch)
+            self.engine.apply_dialog_confirmation(batch, plan["confirmation"])
         self.assertEqual(self.remote["title"], "new")
 
     def test_previous_approval_format_requires_a_new_preview(self):
-        with patch.object(workflow, "APPROVAL_VERSION", 3):
+        with patch.object(workflow, "APPROVAL_VERSION", workflow.APPROVAL_VERSION - 1):
             previous = self.plan()
         self.assertNotIn({"id": previous["id"], "status": "pending"}, self.engine.refresh()["pending"])
-        self.assertFalse(self.engine.confirm(previous["confirmation"]))
+        with self.assertRaises(workflow.WorkflowError):
+            self.engine.apply_dialog_confirmation(previous["id"], previous["confirmation"])
         current = self.plan()
-        self.assertTrue(self.engine.confirm(current["confirmation"]))
+        self.assertEqual(self.engine.review_preview(current["id"])["confirmation"], current["confirmation"])
 
     def test_binding_changes_remove_stale_pending_previews(self):
         preview = self.plan()
@@ -108,13 +107,14 @@ class WorkflowTests(unittest.TestCase):
         config["watch"].pop("wiki-page")
         self.engine.bind(config)
         self.assertNotIn({"id": preview["id"], "status": "pending"}, self.engine.refresh(reuse=True)["pending"])
-        self.assertFalse(self.engine.confirm(preview["confirmation"]))
+        with self.assertRaises(workflow.WorkflowError):
+            self.engine.apply_dialog_confirmation(preview["id"], preview["confirmation"])
 
     def test_conflict_does_not_write(self):
         plan = self.plan()
-        self.engine.confirm(plan["confirmation"])
+
         self.remote["title"] = "human"
-        self.assertEqual(self.engine.apply(plan["id"])["status"], "conflict")
+        self.assertEqual(self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])["status"], "conflict")
         self.assertEqual(self.remote["title"], "human")
 
     def test_create_and_delete_uses_only_verified_created_id(self):
@@ -148,10 +148,10 @@ class WorkflowTests(unittest.TestCase):
                 self.engine.prepare([changes[0], {**changes[1], "id": "item1"}])
             preview = self.engine.prepare(changes)
             with self.assertRaises(workflow.WorkflowError):
-                self.engine.apply(preview["id"])
+                self.engine.apply_dialog_confirmation(preview["id"], "")
             self.assertEqual(calls, [])
-            self.engine.confirm(preview["confirmation"])
-            result = self.engine.apply(preview["id"])
+
+            result = self.engine.apply_dialog_confirmation(preview["id"], preview["confirmation"])
             self.assertEqual(result["status"], "verified")
             self.assertEqual([row["id"] for row in result["receipts"]], ["created1", "created1"])
             self.assertTrue(all(row["write_hook"] == "passed" for row in result["receipts"]))
@@ -159,9 +159,9 @@ class WorkflowTests(unittest.TestCase):
 
             remote.update(id="created2", is_deleted=0)
             draft = self.engine.prepare(changes)
-            self.engine.confirm(draft["confirmation"])
+
             with patch.object(self.engine, "verify", side_effect=workflow.WorkflowError("could not verify creation")):
-                skipped = self.engine.apply(draft["id"])
+                skipped = self.engine.apply_dialog_confirmation(draft["id"], draft["confirmation"])
             self.assertEqual(skipped["status"], "sent")
             self.assertEqual(skipped["unattempted"][0]["action"], "delete_created")
             self.assertEqual(calls, ["create", "delete", "create"])
@@ -173,7 +173,7 @@ class WorkflowTests(unittest.TestCase):
             with self.engine.transaction() as state:
                 state["batches"][draft["id"]]["status"] = "verified"
             self.assertEqual(self.engine.status(draft["id"])["batches"][0]["status"], "partial")
-            recovered = self.engine.apply(draft["id"])
+            recovered = self.engine.apply_dialog_confirmation(draft["id"], draft["confirmation"])
             self.assertEqual(recovered["status"], "verified")
             self.assertEqual([row["id"] for row in recovered["receipts"]], ["created2", "created2"])
             self.assertEqual(calls, ["create", "delete", "create", "delete"])
@@ -244,27 +244,27 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(plan["operations"][0]["before"]["homepage"]["id"], "home")
             self.assertEqual(plan["operations"][2]["from_operation"], 2)
             content += "# 项目交付资料"
-            self.engine.confirm(plan["confirmation"])
-            self.assertEqual(self.engine.apply(plan["id"])["status"], "conflict")
+
+            self.assertEqual(self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])["status"], "conflict")
             self.assertEqual(writes, [])
             content = welcome
             plan = self.engine.prepare([delete, create, cleanup])
-            self.engine.confirm(plan["confirmation"])
-            result = self.engine.apply(plan["id"])
+
+            result = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
             self.assertEqual(result["status"], "sent")
             self.assertEqual(writes, [("delete", "old-space")])
             with self.assertRaises(workflow.WorkflowError):
-                self.engine.apply(plan["id"])
+                self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
             expose_deleted = True
             self.assertEqual(self.engine.reconcile(plan["id"])["batches"][0]["status"], "partial")
-            result = self.engine.apply(plan["id"])
+            result = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
             self.assertEqual(result["status"], "verified")
             self.assertTrue(all(row["write_hook"] == "passed" for row in result["receipts"]))
             self.assertEqual(writes, [("delete", "old-space"), ("create", fields), ("delete", "new-space")])
             deny_create = True
             plan = self.engine.prepare([create, cleanup])
-            self.engine.confirm(plan["confirmation"])
-            result = self.engine.apply(plan["id"])
+
+            result = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
             self.assertEqual(result["status"], "rejected")
             self.assertEqual(result["receipts"][0]["http_status"], 403)
             self.assertEqual(result["unattempted"][0]["action"], "delete_created")
@@ -296,8 +296,8 @@ class WorkflowTests(unittest.TestCase):
                 self.engine.prepare({**change, "data": {"status_id": "foreign"}})
             preview = self.engine.prepare(change)
             self.assertEqual(preview["operations"][0]["before"], {"status_id": "failed", "remark": "previous"})
-            self.engine.confirm(preview["confirmation"])
-            self.assertEqual(self.engine.apply(preview["id"])["status"], "verified")
+
+            self.assertEqual(self.engine.apply_dialog_confirmation(preview["id"], preview["confirmation"])["status"], "verified")
 
     def test_testcase_steps_round_trip_with_ungrouped_step(self):
         config = self.engine.config()
@@ -337,8 +337,8 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(self.engine, "pc", side_effect=pc):
             preview = self.engine.prepare(changes)
             self.assertNotIn("group_id", preview["operations"][0]["data"]["steps"][0])
-            self.engine.confirm(preview["confirmation"])
-            self.assertEqual(self.engine.apply(preview["id"])["status"], "verified")
+
+            self.assertEqual(self.engine.apply_dialog_confirmation(preview["id"], preview["confirmation"])["status"], "verified")
 
             self.assertEqual(self.engine.prepare(changes[:1])["status"], "no_change")
 
@@ -391,8 +391,8 @@ class WorkflowTests(unittest.TestCase):
             plan = self.engine.prepare({"kind": "testcase", "action": "update", "id": "case1",
                                         "data": {"steps": []}})
             self.assertEqual(len(plan["operations"][0]["before"]["steps"]), 1)
-            self.assertTrue(self.engine.confirm(plan["confirmation"]))
-            self.assertEqual(self.engine.apply(plan["id"])["status"], "verified")
+
+            self.assertEqual(self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])["status"], "verified")
             self.assertEqual(record["steps"], [])
 
     def test_testcase_write_ignores_only_optional_null_representation_changes(self):
@@ -412,9 +412,9 @@ class WorkflowTests(unittest.TestCase):
                 with patch.object(self.engine, "pc", side_effect=pc) as mock_pc:
                     plan = self.engine.prepare({"kind": "testcase", "action": "update", "id": "case1",
                                                 "data": {"steps": [{**old_step, "description": "After"}]}})
-                    self.assertTrue(self.engine.confirm(plan["confirmation"]))
+
                     record["steps"] = [{**old_step, "description": "Concurrent edit"}] if changed_description else [old_step]
-                    result = self.engine.apply(plan["id"])
+                    result = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
                     self.assertEqual(result["status"], expected_status)
                     self.assertEqual(sum(call.args[0][2] == "update" for call in mock_pc.call_args_list),
                                      0 if changed_description else 1)
@@ -428,29 +428,11 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(self.engine, "pc", return_value={"id": "case1", "steps": []}) as pc:
             with patch.object(workflow, "testcase_steps", side_effect=lambda steps: steps):
                 preview = self.engine.prepare(changes)
-            self.engine.confirm(preview["confirmation"])
-            batch = self.engine.apply(preview["id"])
+
+            batch = self.engine.apply_dialog_confirmation(preview["id"], preview["confirmation"])
             self.assertEqual(batch["status"], "conflict")
             self.assertIn("重新预览", batch["receipts"][0]["reason"])
             self.assertTrue(all(call.args[0][2] == "get" for call in pc.call_args_list))
-
-    def test_raw_native_write_is_blocked_but_read_is_allowed(self):
-        self.assertTrue(workflow.protected_command("pc pjm workitem update A --data @-"))
-        self.assertTrue(workflow.protected_command("command /usr/local/bin/pc ship ticket create --data @-"))
-        self.assertTrue(workflow.protected_command("curl -X PATCH https://pc.example.org/v2/pjm/workitems/A",
-                                                   "pc.example.org"))
-        self.assertTrue(workflow.protected_command("python3 /tmp/workflow.py --session s review batch"))
-        self.assertFalse(workflow.protected_command("pc pjm workitem get A"))
-        self.assertFalse(workflow.protected_command("pc pjm workitem get A | jq .id"))
-        self.assertTrue(workflow.protected_command("pc pjm workitem get A; pc pjm workitem update A"))
-        self.assertFalse(workflow.protected_command("curl https://open.pingcode.com/v2/pjm/projects"))
-        self.assertFalse(workflow.protected_command("curl https://example.org"))
-
-    def test_non_write_events_have_no_side_effects(self):
-        for name in ("SessionStart", "UserPromptSubmit"):
-            event = {"hook_event_name": name, "cwd": str(self.root), "session_id": "new-session"}
-            self.assertEqual(hooks.handle("codex", event, self.engine.home), {})
-        self.mock_pc.assert_not_called()
 
     def test_comments_change_without_resource_edit(self):
         config = self.engine.config()
@@ -468,64 +450,13 @@ class WorkflowTests(unittest.TestCase):
                 {"action": "comments", "kind": "workitem", "id": "item1", "change": "updated"}
             ])
 
-    def test_confirmation_requires_latest_real_user_message(self):
-        session = "b23b8038-ef14-4c2e-8d35-1bb684938bc1"
-        transcript = self.root / f"{session}.jsonl"
-        engine = workflow.Workflow(self.root, self.engine.home, "claude-code", session)
-        with patch.object(workflow.Workflow, "pc", side_effect=self.pc):
-            plan = engine.prepare({"kind": "workitem", "action": "update", "id": "item1",
-                                   "data": {"title": "confirmed by user"}})
-            event = {"hook_event_name": "PreToolUse", "cwd": str(self.root), "session_id": session,
-                     "transcript_path": str(transcript), "tool_name": "mcp__pingcode_workflow_mcp__apply_changes",
-                     "tool_input": {"project": str(self.root), "host": "claude-code", "session_id": session,
-                                    "batch_id": plan["id"]}}
-            user = {"type": "user", "sessionId": session, "message": {"role": "user", "content": plan["confirmation"]}}
-            transcript.write_text(json.dumps({**user, "isMeta": True}) + "\n")
-            self.assertEqual(hooks.handle("claude-code", event, engine.home)["hookSpecificOutput"]["permissionDecision"], "deny")
-            newer = {**user, "message": {"role": "user", "content": "取消"}}
-            transcript.write_text(json.dumps(user) + "\n" + json.dumps(newer) + "\n")
-            self.assertEqual(hooks.handle("claude-code", event, engine.home)["hookSpecificOutput"]["permissionDecision"], "deny")
-            transcript.write_text(json.dumps(user) + "\n")
-            self.assertEqual(hooks.handle("claude-code", event, engine.home), {})
-            with self.assertRaisesRegex(workflow.WorkflowError, "PreToolUse"):
-                engine.apply(plan["id"], "cli")
-            result = engine.apply(plan["id"], "mcp")
-            self.assertEqual(result["status"], "verified")
-            self.assertEqual(result["receipts"][0]["write_hook"], "passed")
-
-    def test_git_push_and_release_do_not_require_pingcode_confirmation(self):
-        (self.root / ".git").mkdir()
-        for host in ("codex", "claude-code"):
-            for command in ("git push origin main", "gh release create v0.2.0 dist/package.zip"):
-                with self.subTest(host=host, command=command):
-                    event = {"hook_event_name": "PreToolUse", "cwd": str(self.root), "session_id": "session",
-                             "tool_name": "Bash", "tool_input": {"command": command}}
-                    self.assertEqual(hooks.handle(host, event, self.engine.home), {})
-
-    def test_unbound_directory_still_blocks_direct_remote_writes(self):
-        cwd = self.root / "unbound"
-        cwd.mkdir()
-        unbound_home = self.root / "other-state"
-        for command, denied in (
-            ("pc pjm workitem update A --data @-", True),
-            ("pc pjm workitem get A", False),
-            ("pc login", False),
-            ("pc wiki space create --help", False),
-            ("git status", False),
-        ):
-            with self.subTest(command=command):
-                event = {"hook_event_name": "PreToolUse", "cwd": str(cwd), "session_id": "session",
-                         "tool_name": "Bash", "tool_input": {"command": command}}
-                decision = hooks.handle("codex", event, unbound_home)
-                self.assertEqual(bool(decision), denied)
-
     def test_per_write_hook_can_stop_remaining_batch(self):
         plan = self.engine.prepare([
             {"kind": "workitem", "action": "update", "id": "item1", "data": {"title": "new"}},
             {"kind": "workitem", "action": "comment", "id": "item1", "data": {"content": "comment"}},
         ])
         self.assertIn(plan["confirmation"], plan["confirmation_markdown"])
-        self.engine.confirm(plan["confirmation"])
+
         gate = self.engine.before_write_hook
 
         def check(batch, index, operation, receipt):
@@ -534,17 +465,17 @@ class WorkflowTests(unittest.TestCase):
             return gate(batch, index, operation, receipt)
 
         with patch.object(self.engine, "before_write_hook", side_effect=check) as hook:
-            result = self.engine.apply(plan["id"])
+            result = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
         self.assertEqual(hook.call_count, 2)
         self.assertEqual([row["status"] for row in result["receipts"]], ["verified", "hook_blocked"])
         self.assertFalse(any(call.args[0][:2] == ["comments", "create"] for call in self.mock_pc.call_args_list))
 
     def test_reconcile_recovers_readback_without_repeating_write(self):
         plan = self.plan()
-        self.engine.confirm(plan["confirmation"])
+
         pending = workflow.PingCodeHTTPError(503, "123456", "Readback unavailable", "req-123")
         with patch.object(self.engine, "verify", side_effect=pending):
-            sent = self.engine.apply(plan["id"])
+            sent = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
             self.assertEqual(sent["status"], "sent")
             receipt = sent["receipts"][0]
             self.assertEqual(receipt["http_status"], 503)
@@ -567,11 +498,11 @@ class WorkflowTests(unittest.TestCase):
                     {"kind": "workitem", "action": "update", "id": "item1", "data": {"title": "new"}},
                     {"kind": "workitem", "action": "comment", "id": "item1", "data": {"content": "next"}},
                 ])
-                self.engine.confirm(plan["confirmation"])
+
                 if checkpoint == "running":
                     with patch.object(self.engine, "record", side_effect=KeyboardInterrupt):
                         with self.assertRaises(KeyboardInterrupt):
-                            self.engine.apply(plan["id"])
+                            self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
                 else:
                     execute = self.engine.execute
                     stop_at = int(checkpoint == "between_operations")
@@ -583,9 +514,9 @@ class WorkflowTests(unittest.TestCase):
 
                     with patch.object(self.engine, "execute", side_effect=stop):
                         with self.assertRaises(KeyboardInterrupt):
-                            self.engine.apply(plan["id"])
+                            self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
                 before = self.mock_pc.call_count
-                restarted = workflow.Workflow(self.root, self.engine.home, self.engine.host, self.engine.session)
+                restarted = workflow.Workflow(self.root, self.engine.home)
                 row = restarted.reconcile(plan["id"])["batches"][0]
                 self.assertEqual(row["status"], "interrupted")
                 applied = int(checkpoint == "between_operations")
@@ -595,14 +526,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn({"id": plan["id"], "status": "interrupted"}, restarted.refresh()["pending"])
                 self.assertEqual(restarted.reconcile(plan["id"])["batches"][0], row)
                 with self.assertRaises(workflow.WorkflowError):
-                    restarted.apply(plan["id"])
+                    restarted.apply_dialog_confirmation(plan["id"], plan["confirmation"])
                 self.assertEqual(self.mock_pc.call_count, before)
 
     def test_reconcile_explains_interrupted_comment_without_an_id(self):
         plan = self.engine.prepare(
             {"kind": "workitem", "action": "comment", "id": "item1", "data": {"content": "reviewed"}}
         )
-        self.engine.confirm(plan["confirmation"])
+
         def interrupt(args, payload=None, **kwargs):
             if args[:2] == ["comments", "create"]:
                 raise KeyboardInterrupt
@@ -610,7 +541,7 @@ class WorkflowTests(unittest.TestCase):
 
         with patch.object(self.engine, "pc", side_effect=interrupt) as remote:
             with self.assertRaises(KeyboardInterrupt):
-                self.engine.apply(plan["id"])
+                self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
         self.assertEqual([call.args[0][:2] for call in remote.call_args_list],
                          [["pjm", "workitem"], ["comments", "create"]])
         row = self.engine.reconcile(plan["id"])["batches"][0]
@@ -624,7 +555,7 @@ class WorkflowTests(unittest.TestCase):
             {"kind": "workitem", "action": "update", "id": "item1", "data": {"title": "new"}},
             {"kind": "workitem", "action": "comment", "id": "item1", "data": {"content": "next"}},
         ])
-        self.engine.confirm(plan["confirmation"])
+
         execute = self.engine.execute
         expiry = plan["expires"]
 
@@ -635,7 +566,7 @@ class WorkflowTests(unittest.TestCase):
 
         with (patch.object(workflow.time, "time", return_value=expiry - 1) as now,
               patch.object(self.engine, "execute", side_effect=apply_then_expire) as dispatch):
-            result = self.engine.apply(plan["id"])
+            result = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
         self.assertEqual(dispatch.call_count, 1)
         self.assertEqual(result["status"], "expired")
         self.assertEqual(result["unattempted"], [{"kind": "workitem", "action": "comment", "id": "item1"}])
@@ -646,7 +577,7 @@ class WorkflowTests(unittest.TestCase):
             {"kind": "workitem", "action": "update", "id": "item1", "data": {"title": "new"}},
             {"kind": "workitem", "action": "comment", "id": "item1", "data": {"content": "next"}},
         ])
-        self.engine.confirm(plan["confirmation"])
+
 
         def remote(args, payload=None, **kwargs):
             if args[2] == "update":
@@ -654,7 +585,7 @@ class WorkflowTests(unittest.TestCase):
             return self.remote.copy()
 
         with patch.object(self.engine, "pc", side_effect=remote) as cli:
-            result = self.engine.apply(plan["id"])
+            result = self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
             self.assertEqual(self.engine.reconcile(plan["id"])["batches"][0]["status"], "rejected")
         self.assertEqual(result["receipts"][0]["http_status"], 403)
         self.assertEqual(result["status"], "rejected")
@@ -663,96 +594,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_project_lock_prevents_a_second_executor(self):
         plan = self.plan()
-        self.engine.confirm(plan["confirmation"])
+
         with self.engine.lock("execution", blocking=False):
             with self.assertRaises(workflow.WorkflowError):
-                self.engine.apply(plan["id"])
-        self.assertEqual(self.engine.apply(plan["id"])["status"], "verified")
-
-    def test_generic_review_requires_terminal_and_exact_confirmation(self):
-        engine = workflow.Workflow(self.root, self.engine.home, "generic", "portable")
-        with patch.object(workflow.Workflow, "pc", side_effect=self.pc):
-            plan = engine.prepare({"kind": "workitem", "action": "update", "id": "item1",
-                                   "data": {"title": "confirmed in terminal"}})
-            with patch.object(sys.stdin, "isatty", return_value=False):
-                with self.assertRaises(workflow.WorkflowError):
-                    engine.review(plan["id"])
-            with (patch.object(sys.stdin, "isatty", return_value=True),
-                  patch.object(sys.stdout, "isatty", return_value=True),
-                  patch("builtins.print") as preview):
-                with patch("builtins.input", return_value="confirm"):
-                    with self.assertRaises(workflow.WorkflowError):
-                        engine.review(plan["id"])
-                self.assertEqual(self.remote["title"], "old")
-                rendered = json.loads(preview.call_args.args[0])
-                self.assertEqual(rendered["operations"][0]["before"], {"title": "old"})
-                with patch("builtins.input", return_value=plan["confirmation"]):
-                    self.assertEqual(engine.review(plan["id"])["status"], "verified")
-
-    def test_installer_preserves_hooks_and_executes_both_host_adapters(self):
-        previous_group = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo existing"}]}
-        for host in ("codex", "claude-code"):
-            with self.subTest(host=host):
-                path = self.root / (host + ".json")
-                path.write_text(json.dumps({"hooks": {"PreToolUse": [previous_group],
-                    "UserPromptSubmit": [{"hooks": [{"type": "command",
-                        "command": "echo legacy", "statusMessage": "pingcode-workflow"}]}],
-                    "SessionStart": [previous_group]}, "existing": True}))
-                self.assertTrue(install_hooks.register(host, path, self.engine.home)["changed"])
-                self.assertFalse(install_hooks.register(host, path, self.engine.home)["changed"])
-                config = json.loads(path.read_text())
-                self.assertTrue(config["existing"])
-                self.assertEqual(config["hooks"]["SessionStart"], [previous_group])
-                if host == "codex":
-                    self.assertEqual(len(config["hooks"]["UserPromptSubmit"]), 1)
-                    self.assertEqual(config["hooks"]["UserPromptSubmit"][0]["hooks"][0]["statusMessage"],
-                                     install_hooks.HOOK_ID)
-                else:
-                    self.assertNotIn("UserPromptSubmit", config["hooks"])
-                self.assertEqual(config["hooks"]["PreToolUse"][0], previous_group)
-                command = config["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
-                field = "cmd" if host == "codex" else "command"
-                event = {"hook_event_name": "PreToolUse", "tool_input": {field: "echo pingcode-workflow-probe"}}
-                result = subprocess.run(command, shell=True, input=json.dumps(event),
-                                        capture_output=True, text=True, check=True)
-                self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
-
-    def test_installer_replaces_old_claude_registration_after_state_directory_changes(self):
-        path = self.root / "claude.json"
-        host = "claude-code"
-        install_hooks.register(host, path, self.engine.home)
-        config = json.loads(path.read_text())
-        unrelated = {"hooks": [{"type": "command",
-                                "command": f"echo '{self.root / 'other' / 'hooks'}/other runpy.run_path'"}]}
-        config["hooks"]["PreToolUse"].insert(0, unrelated)
-        path.write_text(json.dumps(config))
-        install_hooks.register(host, path, self.root / "other")
-        groups = json.loads(path.read_text())["hooks"]["PreToolUse"]
-        self.assertEqual(len(groups), 2)
-        self.assertEqual(groups[0], unrelated)
-        self.assertIn(str(self.root / "other"), groups[1]["hooks"][0]["command"])
-
-    def test_installer_status_reports_missing_current_and_stale_without_writing(self):
-        path = self.root / "codex.json"
-        host = "codex"
-        status = install_hooks.registration_status(host, path, self.engine.home)
-        self.assertEqual(status["events"], {"UserPromptSubmit": "missing", "PreToolUse": "missing"})
-        self.assertFalse(path.exists())
-        self.assertFalse((self.engine.home / "hooks").exists())
-        install_hooks.register(host, path, self.engine.home)
-        before = path.read_bytes()
-        current = install_hooks.registration_status(host, path, self.engine.home)
-        self.assertEqual(current["events"], {"UserPromptSubmit": "current", "PreToolUse": "current"})
-        stale = install_hooks.registration_status(host, path, self.root / "different")
-        self.assertEqual(stale["events"], {"UserPromptSubmit": "stale", "PreToolUse": "stale"})
-        self.assertEqual(path.read_bytes(), before)
-        self.assertFalse((self.root / "different").exists())
-
-    def test_hook_returns_structured_denial_for_malformed_native_events(self):
-        event = {"hook_event_name": "PreToolUse", "tool_name": "mcp__pingcode_workflow_mcp__apply_changes",
-                 "tool_input": ["unexpected"], "session_id": "session", "cwd": str(self.root)}
-        for payload in ([], event):
-            with self.subTest(payload=payload):
-                result = subprocess.run([sys.executable, hooks.__file__, "--host", "codex"],
-                                        input=json.dumps(payload), capture_output=True, text=True, check=True)
-                self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])
+        self.assertEqual(self.engine.apply_dialog_confirmation(plan["id"], plan["confirmation"])["status"], "verified")

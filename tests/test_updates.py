@@ -33,7 +33,7 @@ class UpdateTests(unittest.TestCase):
             archive.writestr("pingcode-workflow-mcp/AGENTS.md", "# Workflow")
             archive.writestr("pingcode-workflow-mcp/README.md", "workflow")
             archive.writestr("pingcode-workflow-mcp/VERSION", version or self.next_version)
-            for name in ("server.py", "workflow.py", "hooks.py", "updates.py", "install_hooks.py", "permissions.py"):
+            for name in ("server.py", "workflow.py", "updates.py", "permissions.py"):
                 archive.writestr("pingcode-workflow-mcp/scripts/" + name, "# test module")
             for name in ("docs/integration.md", "docs/permissions.md", "examples/binding.json"):
                 if name != missing:

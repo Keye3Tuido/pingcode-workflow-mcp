@@ -23,7 +23,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
 
-from workflow import CONTEXT_READ_TIMEOUT, RESOURCES, Workflow, WorkflowError, bound_root, default_home, digest, git_root
+from workflow import CONTEXT_READ_TIMEOUT, RESOURCES, Workflow, WorkflowError, bound_root, default_home, git_root
 from updates import check_updates
 from permissions import authorization
 
@@ -40,11 +40,10 @@ server = FastMCP("pingcode_workflow_mcp", instructions=(
     "or a permission error never authorizes a CLI or browser write. "
     "Read the current task's work items, requirements, releases, "
     "Wiki and test records with read_context. At review, acceptance, release or a material change, "
-    "assess all linked resources. When bootstrap reports approval_dialog=true, prepare_changes with "
-    "approval=user and call review_changes to show the full preview and copyable confirmation in the "
-    "conversation. The dialog response executes the batch directly. Otherwise use the installed native "
-    "conversation approval path with approval=session. Display the full preview and confirmation_markdown "
-    "and wait for the exact user message before apply_changes. Report individual receipts and reconcile "
+    "assess all linked resources. Call prepare_changes and, when "
+    "bootstrap reports approval_dialog=true, call review_changes to show the full preview and copyable "
+    "confirmation in the conversation. The dialog response executes the batch directly. If a form cannot "
+    "be displayed to the user, report that and leave the batch unexecuted. Report individual receipts and reconcile "
     "uncertain outcomes without retrying writes. "
     "For setup or authorization errors use authorization_guide and show its clickable settings link "
     "and required scopes together. Set open_page=true when the user asks to open authorization. "
@@ -52,7 +51,6 @@ server = FastMCP("pingcode_workflow_mcp", instructions=(
 ))
 log = logging.getLogger("pingcode-workflow-mcp")
 WORKITEM_REF = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{1,20}-[0-9]+(?![A-Za-z0-9])")
-Host = Literal["codex", "claude-code", "generic"]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 LOCAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
@@ -92,8 +90,8 @@ update_lock = Lock()
 session_updates = OrderedDict()
 
 
-def session_update(host, session_id):
-    key = (host, session_id)
+def session_update(project, session_id):
+    key = (project, session_id)
     with update_lock:
         cached = session_updates.get(key)
         if cached is None or time.time() >= cached[1]:
@@ -114,16 +112,16 @@ def checked_update():
     return result, float("inf")
 
 
-def invoke(operation, project, session_id, host, callback, *, allow_unbound=False, read_only=False):
+def invoke(operation, project, session_id, callback, *, allow_unbound=False, read_only=False):
     try:
         if not Path(project).is_absolute() or not 1 <= len(session_id) <= 256:
-            raise WorkflowError("请使用本地项目绝对路径及有效的宿主会话 ID。")
+            raise WorkflowError("请使用本地项目绝对路径及有效的会话标识。")
         home = default_home()
         root = bound_root(project, home)
         unbound_read = read_only and root is None
         if root is None and allow_unbound:
             root = git_root(project)
-        engine = Workflow(root or project, home, host, session_id, unbound_read=unbound_read)
+        engine = Workflow(root or project, home, unbound_read=unbound_read)
         if not allow_unbound and not unbound_read:
             engine.config()
         return callback(engine)
@@ -171,43 +169,37 @@ def remote_repository_name(origin):
 
 
 @server.tool(annotations=LOCAL)
-def bootstrap(ctx: Context, project: str, session_id: str, host: Host, context: str | None = None,
-              new_session: bool = False) -> dict[str, Any]:
-    """Check for updates on the first call in a session, then refresh watched resources and recover batches.
-
-    The optional new_session flag remains available for existing clients.
-    """
+def bootstrap(ctx: Context, project: str, session_id: str, context: str | None = None) -> dict[str, Any]:
+    """Check for updates on the first call in a session, then refresh watched resources and recover batches."""
     def run(engine):
-        result = {"project": str(engine.root), "session_id": session_id, "host": host,
-                  "update": session_update(host, session_id), "approval_dialog": approval_dialog_available(ctx)}
+        result = {"project": str(engine.root), "session_id": session_id,
+                  "update": session_update(engine.root, session_id), "approval_dialog": approval_dialog_available(ctx)}
         if not engine.binding.is_file():
             source = Path(__file__).resolve().parents[1]
             return {**result, "status": "unbound", "discovery": discovery_hints(engine.root), "binding": {
                 "message": "可直接按项目名、对象类型和 ID 查询。需要自动跟踪或写入时，按示例在 Git 工作区根目录绑定已核实的资源。",
                 "example": str(source / "examples" / "binding.json"),
                 "command": join(["python3", str(source / "scripts" / "workflow.py"), "--root",
-                                 str(engine.root), "--session", "setup", "bind", "<绑定配置文件>"]),
+                                 str(engine.root), "bind", "<绑定配置文件>"]),
             }}
         refresh = engine.refresh(reuse=True)
-        with engine.project_review().transaction(save=False) as approvals:
-            shared = engine.pending_batches(approvals, digest(engine.config()))
-        return {**result, **refresh, "pending": refresh["pending"] + shared, "context": engine.context(context)}
+        return {**result, **refresh, "context": engine.context(context)}
 
-    return invoke("bootstrap", project, session_id, host, run, allow_unbound=True)
+    return invoke("bootstrap", project, session_id, run, allow_unbound=True)
 
 
 @server.tool(annotations=READ)
-def read_context(project: str, session_id: str, host: Host, context: str | None = None,
+def read_context(project: str, session_id: str, context: str | None = None,
                  refs: list[Ref] = Field(default_factory=list), follow: bool = True,
                  relations: bool = False) -> dict[str, Any]:
     """Read a bound named group or explicit work items, ideas, releases, Wiki pages and tests without binding."""
-    return invoke("read_context", project, session_id, host,
+    return invoke("read_context", project, session_id,
                   lambda engine: engine.context(context, [item.model_dump() for item in refs], follow, relations),
                   read_only=True)
 
 
 @server.tool(annotations=READ)
-def read_resource(project: str, session_id: str, host: Host, kind: str, id: str | None = None,
+def read_resource(project: str, session_id: str, kind: str, id: str | None = None,
                   action: Literal["get", "list", "comments", "attachments", "attachment"] = "get",
                   page: int = 0, attachment_id: str | None = None, comment_id: str | None = None,
                   keywords: str | None = None) -> dict[str, Any]:
@@ -232,29 +224,23 @@ def read_resource(project: str, session_id: str, host: Host, kind: str, id: str 
                    "comments": lambda: engine.list_comments(kind, id, page, timeout=CONTEXT_READ_TIMEOUT)}
         return {"data": readers[action]()}
 
-    return invoke("read_resource", project, session_id, host, run, read_only=True)
+    return invoke("read_resource", project, session_id, run, read_only=True)
 
 
 @server.tool(annotations=LOCAL)
-def prepare_changes(project: str, session_id: str, host: Host, changes: list[Change],
-                    context: str | None = None, approval: Literal["user", "session"] = "session") -> dict[str, Any]:
-    """Prepare one preview and confirmation line. Use approval=user for user-triggered execution from any host."""
-    def run(engine):
-        proposed = [change.model_dump() for change in changes]
-        if approval == "session":
-            return engine.prepare(proposed, context)
-        return {**engine.project_review().prepare(proposed, context), "approval": "user"}
-
-    return invoke("prepare_changes", project, session_id, host, run)
+def prepare_changes(project: str, session_id: str, changes: list[Change],
+                    context: str | None = None) -> dict[str, Any]:
+    """Prepare a shared batch for MCP form approval."""
+    return invoke("prepare_changes", project, session_id,
+                  lambda engine: engine.prepare([change.model_dump() for change in changes], context))
 
 
 @server.tool(annotations=WRITE)
-async def review_changes(ctx: Context, project: str, session_id: str, host: Host, batch_id: str) -> dict[str, Any]:
+async def review_changes(ctx: Context, project: str, session_id: str, batch_id: str) -> dict[str, Any]:
     """Show a user approval dialog in the conversation and execute its batch after confirmation."""
     if not approval_dialog_available(ctx):
         return {"id": batch_id, "approval": "unavailable"}
-    preview = invoke("review_changes", project, session_id, host,
-                     lambda engine: engine.project_review().review_preview(batch_id))
+    preview = invoke("review_changes", project, session_id, lambda engine: engine.review_preview(batch_id))
     message = "核对本批全部 PingCode 变更并输入完整确认行。\n" + json.dumps(preview, ensure_ascii=False, indent=2)
     form_schema = BatchConfirmation.model_json_schema()
     # The MCP form schema allows titles on fields, but not on the root object.
@@ -278,32 +264,14 @@ async def review_changes(ctx: Context, project: str, session_id: str, host: Host
         return {"id": batch_id, "approval": "invalid_response"}
     if confirmation.strip() != preview["confirmation"]:
         return {"id": batch_id, "approval": "invalid_response"}
-    return await asyncio.to_thread(invoke, "review_changes", project, session_id, host,
-                                   lambda engine: engine.project_review().apply_dialog_confirmation(batch_id, confirmation))
-
-
-@server.tool(annotations=WRITE)
-def apply_changes(project: str, session_id: str, host: Host, batch_id: str) -> dict[str, Any]:
-    """Apply a legacy session-approved batch. User-approved batches run directly on user confirmation."""
-    def run(engine):
-        if engine.batch_workflow(batch_id).project_approval:
-            raise WorkflowError("请用 review_changes 在对话内审核该批次，或用 batch_status 查看回执。")
-        if host == "generic":
-            raise WorkflowError("当前宿主需要使用对话审核入口确认写入。")
-        return engine.apply(batch_id, "mcp")
-
-    return invoke("apply_changes", project, session_id, host, run)
+    return await asyncio.to_thread(invoke, "review_changes", project, session_id,
+                                   lambda engine: engine.apply_dialog_confirmation(batch_id, confirmation))
 
 
 @server.tool(annotations=READ)
-def batch_status(project: str, session_id: str, host: Host, batch_id: str | None = None) -> dict[str, Any]:
+def batch_status(project: str, session_id: str, batch_id: str | None = None) -> dict[str, Any]:
     """Read batch status and per-operation receipts, including the result of each write hook."""
-    def run(engine):
-        if batch_id is not None:
-            return engine.batch_workflow(batch_id).status(batch_id)
-        return {"batches": engine.status()["batches"] + engine.project_review().status()["batches"]}
-
-    return invoke("batch_status", project, session_id, host, run)
+    return invoke("batch_status", project, session_id, lambda engine: engine.status(batch_id))
 
 
 @server.tool(annotations=LOCAL)
@@ -346,10 +314,9 @@ async def authorization_guide(ctx: Context, site: str | None = None, read_kinds:
 
 
 @server.tool(annotations=LOCAL)
-def reconcile_batch(project: str, session_id: str, host: Host, batch_id: str) -> dict[str, Any]:
+def reconcile_batch(project: str, session_id: str, batch_id: str) -> dict[str, Any]:
     """Read back uncertain results and update local receipts. Does not repeat any PingCode write."""
-    return invoke("reconcile_batch", project, session_id, host,
-                  lambda engine: engine.batch_workflow(batch_id).reconcile(batch_id))
+    return invoke("reconcile_batch", project, session_id, lambda engine: engine.reconcile(batch_id))
 
 
 if __name__ == "__main__":

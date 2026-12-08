@@ -102,8 +102,8 @@ def verify(data, tag, checksum):
                     or mode not in {0, stat.S_IFREG, stat.S_IFDIR}):
                 raise ValueError("发布包含无效路径或文件类型。")
             names.add(path)
-        for required in ("AGENTS.md", "README.md", "VERSION", "scripts/server.py", "scripts/hooks.py",
-                         "scripts/workflow.py", "scripts/updates.py", "scripts/install_hooks.py",
+        for required in ("AGENTS.md", "README.md", "VERSION", "scripts/server.py",
+                         "scripts/workflow.py", "scripts/updates.py",
                          "scripts/permissions.py", "docs/integration.md", "docs/permissions.md",
                          "examples/binding.json"):
             try:
