@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
+import subprocess
 import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -44,6 +46,39 @@ def fetch(url, allowed, limit):
     return data
 
 
+def release_metadata(repository):
+    endpoint = f"repos/{repository}/releases/latest"
+    try:
+        return json.loads(fetch(f"https://api.github.com/{endpoint}", {"api.github.com"}, 1024 * 1024))
+    except HTTPError as error:
+        if (error.code != 403 or error.headers.get("X-RateLimit-Remaining") != "0"
+                or error.headers.get("Retry-After")):
+            raise
+        fallback = github_metadata(endpoint)
+        if fallback is None:
+            raise
+        return fallback
+    except (URLError, TimeoutError):
+        fallback = github_metadata(endpoint)
+        if fallback is None:
+            raise
+        return fallback
+
+
+def github_metadata(endpoint):
+    github_cli = shutil.which("gh")
+    if github_cli is None:
+        return None
+    try:
+        result = subprocess.run([github_cli, "api", "--hostname", "github.com", endpoint],
+                                capture_output=True, timeout=8, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or len(result.stdout) > 1024 * 1024:
+        return None
+    return json.loads(result.stdout)
+
+
 def version(value):
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", value or "")
     if not match:
@@ -69,9 +104,14 @@ def verify(data, tag, checksum):
             names.add(path)
         for required in ("AGENTS.md", "README.md", "VERSION", "scripts/server.py", "scripts/hooks.py",
                          "scripts/workflow.py", "scripts/updates.py", "scripts/install_hooks.py",
-                         "scripts/permissions.py"):
-            if bundle.getinfo("pingcode-workflow-mcp/" + required).is_dir():
-                raise ValueError("发布包缺少必需文件。")
+                         "scripts/permissions.py", "docs/integration.md", "docs/permissions.md",
+                         "examples/binding.json"):
+            try:
+                entry = bundle.getinfo("pingcode-workflow-mcp/" + required)
+            except KeyError:
+                raise ValueError(f"发布包缺少必需文件 {required}。") from None
+            if entry.is_dir() or stat.S_IFMT(entry.external_attr >> 16) == stat.S_IFDIR:
+                raise ValueError(f"发布包中的 {required} 应为文件。")
         if version(bundle.read("pingcode-workflow-mcp/VERSION").decode().strip()) != version(tag):
             raise ValueError("发布包内版本和发布标签不一致。")
         if bundle.testzip() is not None:
@@ -83,6 +123,7 @@ def check_updates(home=None):
     source = Path(__file__).resolve().parent
     current_path = source / "VERSION" if (source / "VERSION").is_file() else source.parent / "VERSION"
     current = None
+    tag = None
     config_path = home / "updates.json"
     try:
         current = current_path.read_text().strip()
@@ -92,8 +133,7 @@ def check_updates(home=None):
             return {"status": "disabled", "current_version": current}
         if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repository):
             raise ValueError("更新源应填写 GitHub 的 owner/repository。")
-        api = f"https://api.github.com/repos/{repository}/releases/latest"
-        release = json.loads(fetch(api, {"api.github.com"}, 1024 * 1024))
+        release = release_metadata(repository)
         tag = release["tag_name"]
         if version(tag) <= version(current):
             return {"status": "up_to_date", "current_version": current, "latest_version": tag}
@@ -129,8 +169,18 @@ def check_updates(home=None):
     except BlockingIOError:
         return {"status": "in_progress", "current_version": current}
     except HTTPError as error:
-        if error.code == 404:
+        if error.code == 404 and tag is None:
             return {"status": "no_release", "current_version": current}
+        if error.code == 404:
+            return {"status": "error", "current_version": current, "latest_version": tag,
+                    "error": "已找到新版，但发布包下载返回 HTTP 404。"}
+        retry = error.headers.get("Retry-After", "")
+        if error.code == 429 or (error.code == 403 and (retry or error.headers.get("X-RateLimit-Remaining") == "0")):
+            reset = error.headers.get("X-RateLimit-Reset", "")
+            return {"status": "error", "current_version": current,
+                    "error": f"GitHub HTTP {error.code}，更新检查达到请求上限。可使用已登录的 gh 或稍后重试。",
+                    **({"retry_after_seconds": int(retry)} if retry.isdecimal() else {}),
+                    **({"retry_at": int(reset)} if reset.isdecimal() else {})}
         return {"status": "error", "current_version": current, "error": f"GitHub HTTP {error.code}。"}
     except (URLError, TimeoutError):
         return {"status": "error", "current_version": current, "error": "更新源连接失败或超时。"}

@@ -8,15 +8,9 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
-from workflow import CONFIRMATION, Workflow, WorkflowError, default_home, digest, latest_user_message, protected_command
+from workflow import CONFIRMATION, Workflow, WorkflowError, bound_root, default_home, latest_user_message, protected_command
 
 MCP_APPLY = {"mcp__pingcode_workflow_mcp__apply_changes", "mcp__pingcode-workflow-mcp__apply_changes"}
-
-
-def locate_root(cwd, home):
-    path = Path(cwd).resolve()
-    return next((root for root in (path, *path.parents)
-                 if (home / digest(str(root))[:24] / "binding.json").is_file()), None)
 
 
 def deny(reason):
@@ -45,8 +39,9 @@ def shell_apply_arguments(command):
 
 
 def authorize_apply(host, session, root, home, args, transport, transcript):
+    project = args.get("project")
     if (root is None or args.get("host") != host or args.get("session_id") != session
-            or not isinstance(args.get("project"), str) or Path(args["project"]).resolve() != root
+            or not isinstance(project, str) or not Path(project).is_absolute() or bound_root(project, home) != root
             or not isinstance(args.get("batch_id"), str)):
         return deny("写入必须使用当前已绑定项目和本会话的批次。")
     try:
@@ -59,12 +54,14 @@ def authorize_apply(host, session, root, home, args, transport, transcript):
 
 
 def handle(host, event, home):
+    if not isinstance(event, dict):
+        return deny("无法解析 Hook 事件。")
     if host == "codex" and event.get("hook_event_name") == "UserPromptSubmit":
         prompt, session = event.get("prompt"), event.get("session_id")
         cwd, transcript = event.get("cwd"), event.get("transcript_path")
         if (isinstance(prompt, str) and CONFIRMATION.fullmatch(prompt.strip())
                 and isinstance(session, str) and isinstance(cwd, str) and isinstance(transcript, str)):
-            root = locate_root(cwd, home)
+            root = bound_root(cwd, home)
             if root is not None:
                 Workflow(root, home, host, session).confirm(prompt, "codex_prompt_hook", transcript)
         return {}
@@ -74,6 +71,8 @@ def handle(host, event, home):
     cwd = event.get("cwd")
     tool_input = event.get("tool_input")
     tool_name = event.get("tool_name")
+    if not isinstance(tool_name, str):
+        tool_name = ""
     command = tool_input.get("command", tool_input.get("cmd", "")) if isinstance(tool_input, dict) else ""
     if isinstance(command, str) and command.strip() == "echo pingcode-workflow-probe":
         return deny("PingCode Workflow 测试命令已由 Hook 拦截。")
@@ -82,22 +81,24 @@ def handle(host, event, home):
     if tool_name not in MCP_APPLY and (not isinstance(command, str) or not command):
         return {}
     transcript = event.get("transcript_path")
+    if tool_name in MCP_APPLY:
+        if not isinstance(tool_input, dict):
+            return deny("无法解析 PingCode 写入参数。")
+        return authorize_apply(host, session, bound_root(cwd, home), home, tool_input, "mcp", transcript)
     workdir = tool_input.get("workdir") if isinstance(tool_input, dict) else None
     execution_root = Path(workdir if isinstance(workdir, str) else cwd).resolve()
-    root = locate_root(execution_root, home)
-    if tool_name in MCP_APPLY:
-        return authorize_apply(host, session, root, home, tool_input or {}, "mcp", transcript)
+    root = bound_root(execution_root, home)
     try:
         shell_args = shell_apply_arguments(command)
     except WorkflowError as error:
         return deny(str(error))
     if shell_args is not None:
         return authorize_apply(host, session, root, home, shell_args, "cli", transcript)
-    if root is None:
-        return {}
     if protected_command(command):
+        if root is None:
+            return deny("当前目录尚未绑定 PingCode。请先完成项目绑定，再通过工作流预览和确认。")
         return deny("请通过 PingCode Workflow 预览变更并获取本会话用户确认。")
-    if re.search(r"\b(?:curl|wget|httpie|fetch)\b", command):
+    if root is not None and re.search(r"\b(?:curl|wget|httpie|fetch)\b", command):
         config = Workflow(root, home, host, session).config()
         api_host = urlsplit(config["base_url"]).hostname or ""
         if protected_command(command, api_host):

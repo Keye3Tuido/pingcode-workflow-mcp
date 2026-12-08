@@ -4,10 +4,16 @@
 # ///
 """Local MCP tools for the shared PingCode workflow."""
 import asyncio
-from functools import lru_cache
+from collections import OrderedDict
 import logging
 from pathlib import Path
+import re
+from shlex import join
+import subprocess
+from threading import Lock
+import time
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from mcp import McpError
@@ -15,13 +21,21 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from workflow import CONTEXT_READ_TIMEOUT, RESOURCES, Workflow, WorkflowError, default_home
+from workflow import CONTEXT_READ_TIMEOUT, RESOURCES, Workflow, WorkflowError, bound_root, default_home, git_root
 from updates import check_updates
 from permissions import authorization
 
 
 server = FastMCP("pingcode_workflow_mcp", instructions=(
-    "Follow project AGENTS.md. Use bootstrap before work and pass new_session=true on the first turn. "
+    "Follow project AGENTS.md. Use bootstrap before work. If unbound, use explicit PingCode references "
+    "or discover candidate projects using read_resource. Verify actual IDs and project ownership with "
+    "read_context. Use bootstrap hints, the current task, local project files and PingCode evidence "
+    "to investigate the scope independently. If evidence is missing after investigation, ask for the "
+    "specific missing information. If the scope is inferred, briefly show the evidence and ask the user "
+    "to confirm it before relying on that scope, even if the inference is strong. "
+    "When a watch list, named context or write needs a binding, use the setup instructions to create "
+    "a local binding from verified scope. Keep PingCode writes in MCP; a missing binding "
+    "or a permission error never authorizes a CLI or browser write. "
     "Read the current task's work items, requirements, releases, "
     "Wiki and test records with read_context. At review, acceptance, release or a material change, "
     "assess all linked resources and prepare one batch with observed updates. Display the full "
@@ -32,6 +46,7 @@ server = FastMCP("pingcode_workflow_mcp", instructions=(
     "Have the user save the token through pc login in their terminal."
 ))
 log = logging.getLogger("pingcode-workflow-mcp")
+WORKITEM_REF = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{1,20}-[0-9]+(?![A-Za-z0-9])")
 Host = Literal["codex", "claude-code", "generic"]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 LOCAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
@@ -45,28 +60,55 @@ class Ref(BaseModel):
 
 class Change(BaseModel):
     kind: str
-    action: Literal["create", "update", "comment", "delete_created"]
+    action: Literal["create", "update", "comment", "delete", "delete_created"]
     id: str | None = None
     data: dict[str, Any]
 
 
 class PermissionChange(BaseModel):
     kind: str
-    action: Literal["create", "update", "comment", "delete_created"]
+    action: Literal["create", "update", "comment", "delete", "delete_created"]
     data: dict[str, Any] = Field(default_factory=dict)
 
 
-@lru_cache(maxsize=64)
-def session_update(project, session_id):
-    return check_updates()
+update_lock = Lock()
+session_updates = OrderedDict()
 
 
-def invoke(operation, project, session_id, host, callback):
+def session_update(host, session_id):
+    key = (host, session_id)
+    with update_lock:
+        cached = session_updates.get(key)
+        if cached is None or time.time() >= cached[1]:
+            session_updates[key] = checked_update()
+            if len(session_updates) > 64:
+                session_updates.popitem(last=False)
+        session_updates.move_to_end(key)
+        return session_updates[key][0]
+
+
+def checked_update():
+    result = check_updates()
+    now = time.time()
+    if result["status"] == "in_progress":
+        return result, now
+    if result["status"] == "error":
+        return result, max(now + result.get("retry_after_seconds", 60), result.get("retry_at", 0))
+    return result, float("inf")
+
+
+def invoke(operation, project, session_id, host, callback, *, allow_unbound=False, read_only=False):
     try:
         if not Path(project).is_absolute() or not 1 <= len(session_id) <= 256:
-            raise WorkflowError("请使用绑定的项目绝对路径及有效的宿主会话 ID。")
-        engine = Workflow(project, default_home(), host, session_id)
-        engine.config()
+            raise WorkflowError("请使用本地项目绝对路径及有效的宿主会话 ID。")
+        home = default_home()
+        root = bound_root(project, home)
+        unbound_read = read_only and root is None
+        if root is None and allow_unbound:
+            root = git_root(project)
+        engine = Workflow(root or project, home, host, session_id, unbound_read=unbound_read)
+        if not allow_unbound and not unbound_read:
+            engine.config()
         return callback(engine)
     except WorkflowError as error:
         log.warning("%s: %s", operation, error)
@@ -76,62 +118,114 @@ def invoke(operation, project, session_id, host, callback):
         raise WorkflowError("工作流本机状态不可用，请核对绑定和状态目录。") from None
 
 
+def discovery_hints(root):
+    hints = {"directory": root.name}
+    if root.is_dir():
+        for key, arguments in (("branch", ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+                               ("repository", ["config", "--get", "remote.origin.url"])):
+            try:
+                result = subprocess.run(["git", "-C", str(root), *arguments], capture_output=True,
+                                        text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            value = result.stdout.strip()
+            if result.returncode != 0 or not value:
+                continue
+            if key == "repository":
+                # Emit the path's last component only. An origin can include credentials.
+                value = remote_repository_name(value)
+            if value:
+                hints[key] = value[:160]
+    hints["workitem_refs"] = list(dict.fromkeys(
+        ref for value in hints.values() for ref in WORKITEM_REF.findall(value)
+    ))
+    return hints
+
+
+def remote_repository_name(origin):
+    if "://" in origin:
+        try:
+            path = urlsplit(origin).path
+        except ValueError:
+            return ""
+    else:
+        path = origin.rpartition(":")[2]
+    return path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+
+
 @server.tool(annotations=LOCAL)
 def bootstrap(project: str, session_id: str, host: Host, context: str | None = None,
               new_session: bool = False) -> dict[str, Any]:
-    """Refresh watched resources and recover pending batches. Pass new_session on the first turn to check updates."""
+    """Check for updates on the first call in a session, then refresh watched resources and recover batches.
+
+    The optional new_session flag remains available for existing clients.
+    """
     def run(engine):
         result = {"project": str(engine.root), "session_id": session_id, "host": host,
-                  **engine.refresh(reuse=True), "context": engine.context(context)}
-        if new_session:
-            result["update"] = session_update(str(engine.root), session_id)
-        return result
+                  "update": session_update(host, session_id)}
+        if not engine.binding.is_file():
+            source = Path(__file__).resolve().parents[1]
+            return {**result, "status": "unbound", "discovery": discovery_hints(engine.root), "binding": {
+                "message": "可直接按项目名、对象类型和 ID 查询。需要自动跟踪或写入时，按示例在 Git 工作区根目录绑定已核实的资源。",
+                "example": str(source / "examples" / "binding.json"),
+                "command": join(["python3", str(source / "scripts" / "workflow.py"), "--root",
+                                 str(engine.root), "--session", "setup", "bind", "<绑定配置文件>"]),
+            }}
+        return {**result, **engine.refresh(reuse=True), "context": engine.context(context)}
 
-    return invoke("bootstrap", project, session_id, host, run)
+    return invoke("bootstrap", project, session_id, host, run, allow_unbound=True)
 
 
 @server.tool(annotations=READ)
 def read_context(project: str, session_id: str, host: Host, context: str | None = None,
                  refs: list[Ref] = Field(default_factory=list), follow: bool = True,
                  relations: bool = False) -> dict[str, Any]:
-    """Read a named group or explicit work items, ideas, releases, Wiki pages and test records in parallel."""
+    """Read a bound named group or explicit work items, ideas, releases, Wiki pages and tests without binding."""
     return invoke("read_context", project, session_id, host,
-                  lambda engine: engine.context(context, [item.model_dump() for item in refs], follow, relations))
+                  lambda engine: engine.context(context, [item.model_dump() for item in refs], follow, relations),
+                  read_only=True)
 
 
 @server.tool(annotations=READ)
-def read_resource(project: str, session_id: str, host: Host, kind: str, id: str,
+def read_resource(project: str, session_id: str, host: Host, kind: str, id: str | None = None,
                   action: Literal["get", "list", "comments", "attachments", "attachment"] = "get",
-                  page: int = 0, attachment_id: str | None = None, comment_id: str | None = None) -> dict[str, Any]:
-    """Read object detail, lists, comments, or attachment metadata. An attachment lookup requires attachment_id."""
+                  page: int = 0, attachment_id: str | None = None, comment_id: str | None = None,
+                  keywords: str | None = None) -> dict[str, Any]:
+    """Read without binding. List projects without an id, optionally filtered by keywords. Other reads require an id."""
     def run(engine):
         if kind not in RESOURCES:
             raise WorkflowError("请使用支持的 PingCode 资源类型。")
+        if action not in {"attachments", "attachment"} and (attachment_id is not None or comment_id is not None):
+            raise WorkflowError("附件和附件所属评论的 ID 仅用于附件查询。")
+        if action == "list" and kind == "project" and id is None:
+            return {"data": engine.list_projects(page, keywords)}
+        if keywords is not None:
+            raise WorkflowError("关键词仅用于项目列表查询。")
+        if id is None:
+            raise WorkflowError("此读取操作需要指定对象或父范围 ID。")
         if action in {"attachments", "attachment"}:
             if (action == "attachment") != (attachment_id is not None):
                 raise WorkflowError("读取单个附件时请提供 attachment_id，查列表时请省略此参数。")
             return {"data": engine.read_attachments(kind, id, page, attachment_id, comment_id)}
-        if attachment_id is not None or comment_id is not None:
-            raise WorkflowError("附件和附件所属评论的 ID 仅用于附件查询。")
         readers = {"get": lambda: engine.read(kind, id, timeout=CONTEXT_READ_TIMEOUT),
                    "list": lambda: engine.list(kind, id, page, timeout=CONTEXT_READ_TIMEOUT),
                    "comments": lambda: engine.list_comments(kind, id, page, timeout=CONTEXT_READ_TIMEOUT)}
         return {"data": readers[action]()}
 
-    return invoke("read_resource", project, session_id, host, run)
+    return invoke("read_resource", project, session_id, host, run, read_only=True)
 
 
 @server.tool(annotations=LOCAL)
 def prepare_changes(project: str, session_id: str, host: Host, changes: list[Change],
                     context: str | None = None) -> dict[str, Any]:
-    """Prepare one preview and confirmation line. A test batch can create one work item and then delete that same item."""
+    """Prepare one preview and confirmation line. A test can create and then remove a work item or private personal Wiki space."""
     return invoke("prepare_changes", project, session_id, host,
                   lambda engine: engine.prepare([change.model_dump() for change in changes], context))
 
 
 @server.tool(annotations=WRITE)
 def apply_changes(project: str, session_id: str, host: Host, batch_id: str) -> dict[str, Any]:
-    """Apply a batch once after the native host records the user's exact confirmation."""
+    """Apply a confirmed batch. A create-and-cleanup test can resume after verifying its completed steps."""
     if host == "generic":
         raise WorkflowError("请让用户在自己的终端审核与执行此批次。")
     return invoke("apply_changes", project, session_id, host, lambda engine: engine.apply(batch_id, "mcp"))
@@ -146,7 +240,11 @@ def batch_status(project: str, session_id: str, host: Host, batch_id: str | None
 @server.tool(annotations=LOCAL)
 def check_for_updates() -> dict[str, Any]:
     """Check the configured release source and download a verified package when a newer version exists."""
-    return check_updates()
+    with update_lock:
+        checked = checked_update()
+        for session in session_updates:
+            session_updates[session] = checked
+        return checked[0]
 
 
 @server.tool(annotations=READ)

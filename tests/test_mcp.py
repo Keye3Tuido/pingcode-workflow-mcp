@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -35,12 +36,59 @@ if module == "attachments":
     sys.exit(0)
 if resource == "page" and action.endswith("-content"):
     resource = "content"
+if resource == "page" and action == "list":
+    assert args[3] == "--space-id"
+    print(json.dumps({"total": 0, "values": []}))
+    sys.exit(0)
+if resource == "project" and action == "list":
+    records = [json.loads(path.read_text()) for path in directory.glob("project-*.json")]
+    keyword = next((arg.partition("=")[2] for arg in args if arg.startswith("--keywords=")), None)
+    if keyword is not None:
+        records = [record for record in records if keyword.lower() in record["name"].lower()]
+    print(json.dumps({"total": len(records), "values": records}))
+    sys.exit(0)
+if resource == "space" and action == "list":
+    assert "--include-deleted" in args
+    values = [] if (directory / "hide-deleted-spaces").exists() else [
+        json.loads(path.read_text()) for path in directory.glob("deleted-space-*.json")]
+    print(json.dumps({"total": len(values), "values": values}))
+    sys.exit(0)
+if resource == "space" and action == "create":
+    payload = json.load(sys.stdin)
+    if (directory / "deny-space-create").exists():
+        print("HTTP 403 simulated", file=sys.stderr)
+        sys.exit(1)
+    created = {"id": "new-space", "scope_id": "owner", "members": [{"id": "owner", "type": "user"}], **payload}
+    (directory / "space-new-space.json").write_text(json.dumps(created))
+    with (directory / "writes.log").open("a") as writes:
+        writes.write("space-create\n")
+    print(json.dumps(created))
+    sys.exit(0)
+if resource == "page" and action == "create":
+    payload = json.load(sys.stdin)
+    page = {"id": "new-page", "name": payload["name"], "space": {"id": payload["space_id"]}}
+    (directory / "page-new-page.json").write_text(json.dumps(page))
+    (directory / "content-new-page.json").write_text(json.dumps({"content": payload["content"]}))
+    with (directory / "writes.log").open("a") as writes:
+        writes.write("page\n")
+    print(json.dumps(page))
+    sys.exit(0)
 ident = args[3]
 path = directory / (resource + "-" + ident + ".json")
 if not path.exists():
-    print("HTTP 404 simulated", file=sys.stderr)
+    if resource == "space":
+        print('Error: API returned error status 400: {"code":"100901","message":"not found or inaccessible"}', file=sys.stderr)
+    else:
+        print("HTTP 404 simulated", file=sys.stderr)
     sys.exit(1)
 record = json.loads(path.read_text())
+if resource == "space" and action == "delete":
+    assert "--data" not in args
+    (directory / ("deleted-space-" + ident + ".json")).write_text(json.dumps({**record, "is_deleted": 1}))
+    path.unlink()
+    with (directory / "writes.log").open("a") as writes:
+        writes.write("space-delete " + ident + "\n")
+    sys.exit(0)
 if action in {"update", "update-content"}:
     payload = json.load(sys.stdin)
     with (directory / "writes.log").open("a") as writes:
@@ -74,6 +122,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             ("project", "p1", {"name": "Project"}),
             ("idea", "i1", {"title": "Idea"}),
             ("release", "r1", {"name": "Release"}),
+            ("space", "s1", {"name": "Team Wiki"}),
+            ("space", "old-space", {"name": "Old temporary space", "scope_id": "owner", "scope_type": "user",
+                                     "visibility": "private", "identifier": "OLD_TEST",
+                                     "members": [{"id": "owner", "type": "user"}]}),
             ("page", "k1", {"name": "Runbook"}),
             ("content", "k1", {"content": "Before"}),
         ):
@@ -82,7 +134,9 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         config.write_text(json.dumps({
             "base_url": "https://example.invalid",
             "watch": {"workitem": ["w1", "missing"]},
-            "targets": {"workitem": ["w1"], "idea": ["i1"], "release": ["r1"], "wiki-content": ["k1"]},
+            "targets": {"workitem": ["w1"], "idea": ["i1"], "release": ["r1"], "wiki-content": ["k1"],
+                        "wiki-space": ["old-space"]},
+            "parents": {"wiki-page": ["s1"]},
             "contexts": {"feature": {"workitem": ["w1"], "idea": ["i1"], "release": ["r1"], "wiki-page": ["k1"]}},
         }))
         subprocess.run([sys.executable, str(SCRIPTS / "workflow.py"), "--root", str(self.project),
@@ -105,6 +159,46 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                      "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
         transcript.write_text(json.dumps(event) + "\n")
 
+    async def test_unbound_read_resolves_explicit_scope(self):
+        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
+        base = {"project": str(self.directory / "unbound"), "session_id": "discovery", "host": "generic"}
+        repository = Path(base["project"])
+        repository.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "feature/ABC-42-add-export", str(repository)], check=True)
+        subprocess.run(["git", "-C", str(repository), "remote", "add", "origin",
+                        "https://example.invalid/group/project.git?extra=ignored"], check=True)
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            (self.store / "project-p2.json").write_text('{"id":"p2","name":"Project Archive"}')
+            (self.store / "workitem-w2.json").write_text('{"id":"w2","title":"Second","project_id":"p2"}')
+            async def call(tool, **kwargs):
+                return await client.call_tool(tool, {**base, **kwargs})
+
+            hints = (await call("bootstrap")).structuredContent["discovery"]
+            self.assertEqual(hints["directory"], "unbound")
+            self.assertEqual(hints["repository"], "project")
+            self.assertEqual(hints["workitem_refs"], ["ABC-42"])
+            projects = await call("read_resource", kind="project", action="list", keywords="Project")
+            self.assertFalse(projects.isError, projects.content)
+            self.assertEqual({row["id"] for row in projects.structuredContent["data"]["values"]}, {"p1", "p2"})
+            detail = await call("read_resource", kind="project", id="p1")
+            self.assertEqual(detail.structuredContent["data"]["id"], "p1")
+            context = await call("read_context", refs=[{"kind": "workitem", "id": "w1"},
+                                                        {"kind": "workitem", "id": "w2"}])
+            objects = context.structuredContent["objects"]
+            self.assertEqual({(row["kind"], row["id"]) for row in objects},
+                             {("workitem", "w1"), ("workitem", "w2"), ("project", "p1"), ("project", "p2")})
+            self.assertEqual({row["id"]: row.get("project_id") for row in objects if row["kind"] == "workitem"},
+                             {"w1": "p1", "w2": "p2"})
+            self.assertTrue((await call("read_context", context="feature")).isError)
+            self.assertTrue((await call("read_resource", kind="workitem", action="list")).isError)
+            rejected = await call("prepare_changes", changes=[
+                {"kind": "workitem", "action": "update", "id": "w1", "data": {"title": "After"}},
+            ])
+            self.assertTrue(rejected.isError)
+            self.assertFalse((self.store / "writes.log").exists())
+            self.assertEqual(len([path for path in self.store.iterdir() if path.is_dir()]), 1)
+
     async def test_discovery_confirmation_write_guard_and_recovery(self):
         params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
         async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
@@ -115,9 +209,35 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(tools["apply_changes"].annotations.readOnlyHint)
             updates = await client.call_tool("check_for_updates", {})
             self.assertEqual(updates.structuredContent["status"], "disabled")
+            unbound = (await client.call_tool("bootstrap", {
+                "project": str(self.directory / "unbound"), "session_id": "unbound-start", "host": "generic",
+            })).structuredContent
+            self.assertEqual(unbound["status"], "unbound")
+            self.assertIn("bind", unbound["binding"]["command"])
+            self.assertEqual(unbound["update"]["status"], "disabled")
+            new_repo = self.directory / "new checkout"
+            repo_child = new_repo / "src"
+            repo_child.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(new_repo)], check=True, capture_output=True)
+            unbound = (await client.call_tool("bootstrap", {
+                "project": str(repo_child), "session_id": "first-bind", "host": "generic",
+            })).structuredContent
+            command = shlex.split(unbound["binding"]["command"])
+            self.assertEqual(unbound["project"], str(new_repo.resolve()))
+            subprocess.run([*command[:-1], str(self.directory / "binding.json")],
+                           env=self.env, check=True, capture_output=True)
+            for directory in (new_repo, repo_child):
+                started = (await client.call_tool("bootstrap", {
+                    "project": str(directory), "session_id": "first-bind", "host": "generic",
+                })).structuredContent
+                self.assertEqual(started["project"], str(new_repo.resolve()))
+                self.assertNotIn("binding", started)
+            child = self.project / "src"
+            child.mkdir()
             started = await client.call_tool("bootstrap", {
-                "project": str(self.project), "session_id": "generic-start", "host": "generic", "new_session": True,
+                "project": str(child), "session_id": "generic-start", "host": "generic",
             })
+            self.assertEqual(started.structuredContent["project"], str(self.project.resolve()))
             self.assertEqual(started.structuredContent["update"]["status"], "disabled")
             permissions = await client.call_tool("authorization_guide", {
                 "site": "https://tenant.pingcode.com/pjm", "read_kinds": ["wiki-page"],
@@ -143,7 +263,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(host=host):
                     session = str(uuid4())
                     transcript = self.directory / f"{session}.jsonl"
-                    base = {"project": str(self.project), "session_id": session, "host": host}
+                    base = {"project": str(child), "session_id": session, "host": host}
 
                     async def call(tool, **args):
                         return await asyncio.wait_for(client.call_tool(tool, {**base, **args}), 20)
@@ -182,7 +302,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue((await call("apply_changes", batch_id=batch)).isError)
                     wrong = self.event(host, "PreToolUse", "other", tool_name=name, tool_input=tool_input)
                     self.assertEqual(wrong["hookSpecificOutput"]["permissionDecision"], "deny")
-                    self.assertEqual(self.event(host, "PreToolUse", session, tool_name=name,
+                    foreign = self.event(host, "PreToolUse", session, cwd=str(self.directory), tool_name=name,
+                                         tool_input=tool_input, transcript_path=str(transcript))
+                    self.assertEqual(foreign["hookSpecificOutput"]["permissionDecision"], "deny")
+                    self.assertEqual(self.event(host, "PreToolUse", session, cwd=str(child), tool_name=name,
                                                 tool_input=tool_input, transcript_path=str(transcript)), {})
                     result = (await call("apply_changes", batch_id=batch)).structuredContent
                     self.assertEqual(result["status"], "verified")
@@ -190,7 +313,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue((await call("apply_changes", batch_id=batch)).isError)
 
                     changes[0]["data"]["title"] += " lost response"
-                    preview = (await call("prepare_changes", changes=changes[:1])).structuredContent
+                    changes[1]["data"]["title"] += " never sent"
+                    preview = (await call("prepare_changes", changes=changes[:2])).structuredContent
                     batch = preview["id"]
                     self.confirmation(host, session, transcript, preview["confirmation"])
                     self.event(host, "PreToolUse", session, tool_name=name, tool_input={**base, "batch_id": batch}, transcript_path=str(transcript))
@@ -199,7 +323,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["status"], "unknown")
                     (self.store / "response-loss").unlink()
                     result = (await call("reconcile_batch", batch_id=batch)).structuredContent
-                    self.assertEqual(result["batches"][0]["status"], "verified")
+                    self.assertEqual(result["batches"][0]["status"], "partial")
+                    self.assertEqual(result["batches"][0]["unattempted"],
+                                     [{"kind": "idea", "action": "update", "id": "i1"}])
+                    started = (await call("bootstrap")).structuredContent
+                    self.assertIn({"id": batch, "status": "partial"}, started["pending"])
+                    self.assertTrue((await call("apply_changes", batch_id=batch)).isError)
             self.assertEqual((self.store / "writes.log").read_text().splitlines(),
                              ["workitem", "idea", "release", "content", "workitem"] * 2)
 
@@ -207,6 +336,17 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         session = str(uuid4())
         transcript = self.directory / f"{session}.jsonl"
         base = {"project": str(self.project), "session_id": session, "host": "codex"}
+        config = self.directory / "hooks.json"
+        subprocess.run([sys.executable, str(SCRIPTS / "install_hooks.py"), "codex", "--hook-config", str(config)],
+                       env=self.env, check=True, capture_output=True)
+        command = json.loads(config.read_text())["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+
+        def submit(prompt):
+            event = {"cwd": str(self.project), "session_id": session,
+                     "hook_event_name": "UserPromptSubmit", "prompt": prompt, "transcript_path": str(transcript)}
+            subprocess.run(shlex.split(command), env=self.env, input=json.dumps(event), text=True,
+                           check=True, capture_output=True)
+
         params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
         async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
             await client.initialize()
@@ -216,19 +356,97 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             args = {**base, "batch_id": plan["id"]}
             self.confirmation("codex", session, transcript, plan["confirmation"])
             self.assertTrue((await client.call_tool("apply_changes", args)).isError)
-            self.event("codex", "UserPromptSubmit", session, prompt=plan["confirmation"],
-                       transcript_path=str(transcript))
+            submit(plan["confirmation"])
             self.confirmation("codex", session, transcript, "Cancel the write")
             self.assertTrue((await client.call_tool("apply_changes", args)).isError)
             self.assertFalse((self.store / "writes.log").exists())
-            self.event("codex", "UserPromptSubmit", session, prompt=plan["confirmation"],
-                       transcript_path=str(transcript))
+            submit(plan["confirmation"])
             self.confirmation("codex", session, transcript, plan["confirmation"])
             response = await client.call_tool("apply_changes", args)
             self.assertFalse(response.isError, response.content)
             self.assertEqual(response.structuredContent["receipts"][0]["write_hook"], "passed")
             self.assertTrue((await client.call_tool("apply_changes", args)).isError)
             self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["workitem"])
+
+    async def test_confirmed_wiki_page_creation_reads_back_metadata_and_markdown(self):
+        session = str(uuid4())
+        transcript = self.directory / f"{session}.jsonl"
+        ctx = {"project": str(self.project), "session_id": session, "host": "codex"}
+        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            draft = (await client.call_tool("prepare_changes", {**ctx, "changes": [
+                {"kind": "wiki-page", "action": "create", "data": {
+                    "name": "CardLoop release notes", "space_id": "s1",
+                    "format_type": "markdown", "content": "# Release notes",
+                }},
+            ]})).structuredContent
+            args = {**ctx, "batch_id": draft["id"]}
+            self.assertTrue((await client.call_tool("apply_changes", args)).isError)
+            self.assertFalse((self.store / "writes.log").exists())
+            self.confirmation("codex", session, transcript, draft["confirmation"])
+            self.event("codex", "UserPromptSubmit", session, prompt=draft["confirmation"],
+                       transcript_path=str(transcript))
+            verified = (await client.call_tool("apply_changes", args)).structuredContent
+            self.assertEqual(verified["status"], "verified")
+            self.assertEqual(verified["receipts"][0]["id"], "new-page")
+            self.assertEqual(verified["receipts"][0]["write_hook"], "passed")
+            self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["page"])
+
+    async def test_personal_wiki_space_retest_through_mcp(self):
+        session = str(uuid4())
+        transcript = self.directory / f"{session}.jsonl"
+        base = {"project": str(self.project), "session_id": session, "host": "codex"}
+        changes = [
+            {"kind": "wiki-space", "action": "delete", "id": "old-space", "data": {}},
+            {"kind": "wiki-space", "action": "create", "data": {"name": "Temporary", "identifier": "MCP_TEMP",
+                                                                 "scope_type": "user", "visibility": "private"}},
+            {"kind": "wiki-space", "action": "delete_created", "data": {}},
+        ]
+        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            scopes = await client.call_tool("authorization_guide", {"changes": changes, "granted_scopes": []})
+            self.assertEqual(set(scopes.structuredContent["missing"]), {
+                "pcp:read:wiki:space", "pcp:write:wiki:space", "pcp:read:wiki:page",
+            })
+            for operations in (changes, changes[1:]):
+                draft = await client.call_tool("prepare_changes", {**base, "changes": operations})
+                self.assertFalse(draft.isError, draft.content)
+                plan = draft.structuredContent
+                args = {**base, "batch_id": plan["id"]}
+                if len(operations) == 3:
+                    self.assertTrue((await client.call_tool("apply_changes", args)).isError)
+                    self.assertFalse((self.store / "writes.log").exists())
+                else:
+                    (self.store / "deny-space-create").touch()
+                self.confirmation("codex", session, transcript, plan["confirmation"])
+                self.assertEqual(self.event("codex", "PreToolUse", session, transcript_path=str(transcript),
+                                            tool_name="mcp__pingcode_workflow_mcp__apply_changes", tool_input=args), {})
+                if len(operations) == 3:
+                    hide = self.store / "hide-deleted-spaces"
+                    hide.touch()
+                    paused = await client.call_tool("apply_changes", args)
+                    self.assertEqual(paused.structuredContent["status"], "sent")
+                    self.assertEqual((self.store / "writes.log").read_text(), "space-delete old-space\n")
+                    hide.unlink()
+                    checked = await client.call_tool("reconcile_batch", args)
+                    self.assertEqual(checked.structuredContent["batches"][0]["status"], "partial")
+                    self.assertTrue((await client.call_tool("apply_changes", args)).isError)
+                    self.assertEqual(self.event("codex", "PreToolUse", session, transcript_path=str(transcript),
+                                                tool_name="mcp__pingcode_workflow_mcp__apply_changes", tool_input=args), {})
+                applied = await client.call_tool("apply_changes", args)
+                self.assertFalse(applied.isError, applied.content)
+                result = applied.structuredContent
+                if len(operations) == 3:
+                    self.assertEqual(result["status"], "verified")
+                    self.assertTrue(all(row["write_hook"] == "passed" for row in result["receipts"]))
+                else:
+                    self.assertEqual(result["status"], "rejected")
+                    self.assertEqual(result["receipts"][0]["http_status"], 403)
+                    self.assertEqual(result["unattempted"][0]["action"], "delete_created")
+        self.assertEqual((self.store / "writes.log").read_text().splitlines(),
+                         ["space-delete old-space", "space-create", "space-delete new-space"])
 
     async def test_authorization_popup_when_supported(self):
         prompts = []

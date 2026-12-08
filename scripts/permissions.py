@@ -57,14 +57,21 @@ def authorization(required_reads=None, changes=None, granted=None, site=None):
     for change in changes:
         kind, action = change["kind"], change["action"]
         resource = RESOURCES.get(kind)
-        supported = kind == "workitem" if action == "delete_created" else getattr(resource, action, "")
+        if action == "delete_created":
+            supported = kind in {"workitem", "wiki-space"}
+        elif action == "delete":
+            supported = kind == "wiki-space"
+        else:
+            supported = bool(getattr(resource, action, ""))
         if not supported:
             raise WorkflowError("该资源不支持所选写入动作。")
         scope = SCOPES[kind]
         scope_sets["read"].add(scope)
         scope_sets["write"].add(scope)
-        if action == "create":
+        if action == "create" and kind in CREATE_READ:
             scope_sets["read"].add(CREATE_READ[kind])
+        if kind == "wiki-space" and action in {"delete", "delete_created"}:
+            scope_sets["read"].add("wiki:page")
         data = change.get("data", {})
         if kind == "workitem" and "release_ids" in data:
             scope_sets["read"].add("pjm:release")

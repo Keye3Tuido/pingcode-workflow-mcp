@@ -28,7 +28,11 @@ class PingCodeHTTPError(WorkflowError):
     def __init__(self, status, code=None):
         self.status = status
         self.code = code
-        super().__init__(f"PingCode CLI 调用失败，HTTP {status}。请核对对象及权限。")
+        hint = {
+            401: "请用 authorization_guide 核对令牌授权并重新登录。",
+            403: "请核对令牌权限和当前账号在目标项目或空间的角色。不要改用 CLI 或网页重试同一写入。",
+        }.get(status, "请核对对象及权限。")
+        super().__init__(f"PingCode CLI 调用失败，HTTP {status}。{hint}")
 
 
 @dataclass(frozen=True)
@@ -59,7 +63,7 @@ RESOURCES = {
         "ship ticket", "title description state_id", "product_id type_id title description",
         "product_id", "ticket"
     ),
-    "wiki-space": Resource("wiki space"),
+    "wiki-space": Resource("wiki space", create="name identifier scope_type visibility"),
     "wiki-page": Resource(
         "wiki page", "name", "space_id name parent_id content format_type", "space_id", "page"
     ),
@@ -78,6 +82,8 @@ WATCH_LIMIT = 12
 WATCH_READ_TIMEOUT = 12
 CONTEXT_READ_TIMEOUT = 30
 ATTACHMENT_READ_TIMEOUT = 60
+# Verified PingCode system welcome page in Markdown with LF line endings.
+WIKI_WELCOME_DIGEST = "ba7d1c2201ca0fee3974810c56bd0a94295185fbd59851d06460a8abe3c549e7"
 LIST_FILTERS = {"workitem": "--project-id", "sprint": "--project-id", "release": "--project-id",
                 "idea": "--product-id", "ticket": "--product-id", "wiki-page": "--space-id",
                 "testcase": "--library-id", "testplan": "--library-id", "testrun": "--testplan-id"}
@@ -88,7 +94,7 @@ CREATE_PARENTS = {"workitem": "project", "idea": "product", "ticket": "product",
 STATE_MODULES = {"workitem": ("pjm", "workitem", True),
                  "idea": ("ship", "idea", False), "ticket": ("ship", "ticket", False)}
 NATIVE_HOSTS = {"codex", "claude-code"}
-APPROVAL_VERSION = 3
+APPROVAL_VERSION = 4
 HOOK_TTL = 30
 CONFIRMATION = re.compile(r"确认 PingCode ([0-9a-f]{16}) ([0-9a-f]{12})")
 CONTEXT_LIMIT = 24
@@ -137,6 +143,24 @@ def old_value(record, key):
         return record[key]
     ref = record.get(key[:-3]) if key.endswith("_id") else None
     return ref.get("id") if isinstance(ref, dict) else None
+
+
+def bound_root(path, home):
+    path = Path(path).resolve()
+    return next((root for root in (path, *path.parents)
+                 if (home / digest(str(root))[:24] / "binding.json").is_file()), None)
+
+
+def git_root(path):
+    path = Path(path).resolve()
+    if not path.is_dir():
+        return path
+    try:
+        result = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+                                capture_output=True, text=True, timeout=5)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return path
+    return Path(result.stdout.rstrip("\n")).resolve() if result.returncode == 0 else path
 
 
 def latest_user_message(host, transcript, session):
@@ -189,18 +213,19 @@ def latest_user_message(host, transcript, session):
 
 
 class Workflow:
-    def __init__(self, root, home, host, session):
+    def __init__(self, root, home, host, session, *, unbound_read=False):
         self.root = Path(root).resolve()
         self.home = Path(home).expanduser()
         self.host = host
         self.session = session
+        self.unbound_read = unbound_read
         self.project_dir = self.home / digest(str(self.root))[:24]
-        self.project_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.state = self.project_dir / (digest([host, session])[:24] + ".json")
         self.binding = self.project_dir / "binding.json"
 
     @contextmanager
     def lock(self, name, blocking=True):
+        self.project_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.project_dir / name, os.O_RDWR | os.O_CREAT, 0o600)
         with os.fdopen(fd, "w") as lock:
             try:
@@ -266,7 +291,10 @@ class Workflow:
         executable = shutil.which("pc") or shutil.which("pc", path=os.defpath + ":/opt/homebrew/bin:/usr/local/bin")
         if not executable:
             raise WorkflowError("找不到 pc。请按官方 use-pingcode-cli 的鉴权资料安装。")
-        command = [executable, *args, "--base-url", base_url or self.config()["base_url"], "--retries", "0"]
+        command = [executable, *args, "--retries", "0"]
+        selected_url = base_url if self.unbound_read else base_url or self.config()["base_url"]
+        if selected_url:
+            command += ["--base-url", selected_url]
         if payload is not None:
             command += ["--data", "@-"]
         try:
@@ -282,7 +310,7 @@ class Workflow:
                 api_code = re.search(r'"code"\s*:\s*"(\d+)"', result.stderr)
                 raise PingCodeHTTPError(int(codes[0]), api_code.group(1) if api_code else None)
             raise WorkflowError("PingCode CLI 调用失败。请核对登录和权限，可调用 MCP authorization_guide 查看勾选清单。")
-        if args[:3] == ["pjm", "workitem", "delete"] and not result.stdout.strip():
+        if args[:3] in (["pjm", "workitem", "delete"], ["wiki", "space", "delete"]) and not result.stdout.strip():
             return None
         try:
             return json.loads(result.stdout)
@@ -307,6 +335,15 @@ class Workflow:
             raise WorkflowError("此查询需要资源支持的父范围 ID 和非负页码。")
         return self.pc([*resource.command.split(), "list", LIST_FILTERS[kind], parent,
                         "--page-index", str(page), "--page-size", "25"], timeout=timeout)
+
+    def list_projects(self, page=0, keywords=None):
+        if page < 0 or (keywords is not None and not 1 <= len(keywords.strip()) <= 120):
+            raise WorkflowError("项目查询需要非负页码，关键词需为 1 到 120 个字符。")
+        command = ["pjm", "project", "list", "--include-archived",
+                   "--page-index", str(page), "--page-size", "25"]
+        if keywords is not None:
+            command.append("--keywords=" + keywords.strip())
+        return self.pc(command, timeout=CONTEXT_READ_TIMEOUT)
 
     def list_comments(self, kind, ident, page=0, timeout=12):
         resource = RESOURCES.get(kind)
@@ -348,7 +385,9 @@ class Workflow:
         return {**current, "remark": notes[0]}
 
     def context(self, name=None, refs=(), follow=True, relations=False):
-        config = self.config()
+        if self.unbound_read and name is not None:
+            raise WorkflowError("命名对象组需要项目绑定。可以直接提供要查询的对象类型和 ID。")
+        config = {} if self.unbound_read else self.config()
         configured = config.get("contexts", {})
         if name is None and not refs:
             return {"contexts": {key: list(group) for key, group in configured.items()}, "objects": []}
@@ -417,7 +456,7 @@ class Workflow:
                             omitted.add(target)
             for ref, (record, error) in zip(frontier, pool.map(fetch, frontier)):
                 result.append(self.context_item(ref, record, error))
-        if digest(self.config()) != digest(config):
+        if not self.unbound_read and digest(self.config()) != digest(config):
             raise WorkflowError("查询期间项目绑定已变化，请重新查询。")
         return {"context": name, "objects": result,
                 "relation_errors": relation_errors,
@@ -451,6 +490,15 @@ class Workflow:
                       "updated_at", "html_url"):
             if field in record:
                 item[field] = record[field]
+        for field in CONTEXT_LINKS.get(kind, {}):
+            key = field + "_id"
+            value = old_value(record, key)
+            if valid_id(value):
+                item[key] = value
+        if kind == "workitem":
+            releases = release_ids(record)
+            if releases:
+                item["release_ids"] = releases
         for field in ("description", "content"):
             if isinstance(record.get(field), str):
                 item[field + "_excerpt"] = record[field][:600]
@@ -465,7 +513,7 @@ class Workflow:
                 recent = state.get("last_refresh", {})
                 if recent.get("config") == config_hash and 0 <= started - recent["time"] < 5_000_000_000:
                     result = recent["result"]
-                    return {**result, "pending": self.pending_batches(state), "cached": True}
+                    return {**result, "pending": self.pending_batches(state, config_hash), "cached": True}
         jobs = [("get", kind, ident) for kind, ids in config.get("watch", {}).items() for ident in ids]
         jobs += [("list", kind, ident) for kind, ids in config.get("lists", {}).items() for ident in ids]
         jobs += [("comments", kind, ident) for kind, ids in config.get("comments", {}).items() for ident in ids]
@@ -508,7 +556,7 @@ class Workflow:
                                     "change": "new" if previous is None else "updated"})
                 local[key] = version
             atomic_json(snapshot_path, {"config": config_hash, "values": shared})
-            result = {"changes": changes, "errors": errors, "pending": self.pending_batches(state),
+            result = {"changes": changes, "errors": errors, "pending": self.pending_batches(state, config_hash),
                       "checked": len(jobs), "cached": False,
                       "watched": [{"action": action, "kind": kind, "id": ident} for action, kind, ident in jobs]}
             if not errors and state.get("last_refresh", {}).get("time", 0) <= started:
@@ -516,12 +564,22 @@ class Workflow:
             return result
 
     @staticmethod
-    def pending_batches(state):
-        active = {"pending", "approved", "running", "checking", "sending", "unknown", "sent"}
+    def pending_batches(state, config_hash):
+        active = {"pending", "approved", "running", "checking", "sending", "unknown", "sent",
+                  "partial", "interrupted"}
         batches = sorted(state.get("batches", {}).items(), key=lambda entry: entry[1].get("created_at", 0))
-        return [{"id": key, "status": item["status"]} for key, item in batches
-                if item["status"] in active and (item["status"] not in {"pending", "approved"}
-                                                or item["body"]["expires"] >= time.time())][-12:]
+        pending = []
+        for key, item in batches:
+            status = Workflow.batch_state(item)
+            if status not in active:
+                continue
+            if status in {"pending", "approved"} and (
+                item["body"]["config"] != config_hash or item["body"].get("version") != APPROVAL_VERSION
+                or item["body"]["expires"] < time.time()
+            ):
+                continue
+            pending.append({"id": key, "status": status})
+        return pending[-12:]
 
     def validate_transition(self, kind, current, desired, config):
         module, resource, supports_source_filter = STATE_MODULES[kind]
@@ -555,19 +613,64 @@ class Workflow:
                 break
         raise WorkflowError(error)
 
+    def wiki_space_snapshot(self, ident):
+        space = self.read("wiki-space", ident)
+        owner = space.get("scope_id") if isinstance(space, dict) else None
+        if (not valid_id(owner) or space.get("id") != ident or space.get("scope_type") != "user"
+                or space.get("visibility") != "private" or space.get("is_deleted") or space.get("is_archived")):
+            raise WorkflowError("只能清理可回读的个人私有空间。")
+        members = space.get("members")
+        if (not isinstance(members, list) or len(members) != 1 or not isinstance(members[0], dict)
+                or members[0].get("type") != "user" or members[0].get("id") != owner):
+            raise WorkflowError("只能清理仅属主可访问的个人空间。")
+        listing = self.list("wiki-page", ident)
+        pages = listing.get("values") if isinstance(listing, dict) else None
+        if not isinstance(pages, list) or len(pages) > 1 or listing.get("total") != len(pages):
+            raise WorkflowError("空间包含其他页面或页面列表无法核实，暂停清理。")
+        snapshot = {key: space.get(key) for key in ("name", "identifier", "scope_type", "visibility", "description",
+                                                    "created_at", "updated_at", "scope_id")}
+        if pages:
+            page = pages[0]
+            if (not isinstance(page, dict) or not valid_id(page.get("id")) or page.get("name") not in {"主页", "Home"}
+                    or "parent" not in page or page["parent"] is not None or page.get("created_at") is None
+                    or page.get("created_at") != page.get("updated_at")):
+                raise WorkflowError("空间含非默认首页或首页已有编辑，暂停清理。")
+            content = self.read("wiki-content", page["id"])
+            if (not isinstance(content, dict) or content.get("id") != page["id"]
+                    or not isinstance(content.get("content"), str)):
+                raise WorkflowError("无法核实首页正文，暂停清理。")
+            markdown = content["content"]
+            if digest(markdown.replace("\r\n", "\n")) != WIKI_WELCOME_DIGEST:
+                raise WorkflowError("正文与已核实的默认首页正文不一致，暂停清理。")
+            snapshot["homepage"] = {"id": page["id"], "name": page["name"],
+                                    "updated_at": page["updated_at"], "content_digest": digest(markdown)}
+        return snapshot
+
     def inspect(self, proposed, config):
         if not isinstance(proposed, dict) or set(proposed) - {"kind", "action", "id", "data"}:
             raise WorkflowError("变更只接受 kind、action、id 和 data。")
         kind, action = proposed.get("kind"), proposed.get("action")
         resource = RESOURCES.get(kind)
         data = proposed.get("data")
+        ident = proposed.get("id")
+        if kind == "wiki-space" and action == "delete":
+            if data != {} or not valid_id(ident) or ident not in config.get("targets", {}).get(kind, []):
+                raise WorkflowError("清理个人空间需要已绑定的内部 ID 和空 data。")
+            return {"kind": kind, "action": action, "id": ident, "data": data,
+                    "before": self.wiki_space_snapshot(ident)}
         if not resource or action not in {"create", "update", "comment"} or not isinstance(data, dict) or not data:
             raise WorkflowError("请选择受支持的资源和变更，并提供非空 data。")
-        ident = proposed.get("id")
         allowed = {"create": resource.create, "update": resource.update,
                    "comment": "content" if resource.comment else ""}[action]
         if not set(data) <= set(allowed.split()) or len(canonical(data).encode()) > 256_000:
             raise WorkflowError("请求包含未开放字段或数据超过 256 KB。")
+        if kind == "wiki-space" and action == "create":
+            name, identifier = data.get("name"), data.get("identifier")
+            if (ident is not None or data.get("scope_type") != "user" or data.get("visibility") != "private"
+                    or not isinstance(name, str) or not name.strip() or len(name) > 32
+                    or not isinstance(identifier, str) or not re.fullmatch(r"[A-Z0-9_-]{1,15}", identifier)):
+                raise WorkflowError("仅支持创建个人私有空间，请提供有效名称和标识。")
+            return {"kind": kind, "action": action, "id": None, "data": data, "before": {}}
         if any(key.endswith("_id") and not valid_id(value) for key, value in data.items()):
             raise WorkflowError("变更字段需要有效的 PingCode ID。")
         if kind == "sprint" and "status" in data and data["status"] not in ("pending", "in_progress", "completed"):
@@ -670,21 +773,25 @@ class Workflow:
             raise WorkflowError("每批次接受 1 到 12 个动作。")
         cleanup = any(isinstance(req, dict) and req.get("action") == "delete_created" for req in requests)
         if cleanup:
-            cleanup_request = {"kind": "workitem", "action": "delete_created", "data": {}}
-            if (len(requests) != 2 or not isinstance(requests[0], dict)
-                    or requests[0].get("action") != "create" or requests[0].get("kind") != "workitem"
-                    or requests[1] not in (cleanup_request, {**cleanup_request, "id": None})):
-                raise WorkflowError("清理只能紧跟同一批次的工作项创建，且不接受现有工作项 ID。")
-            created = self.inspect(requests[0], config)
-            operations = [created, {"kind": "workitem", "action": "delete_created", "id": None,
-                                    "data": {}, "before": created["data"], "from_operation": 1}]
+            create = requests[-2] if len(requests) >= 2 and isinstance(requests[-2], dict) else {}
+            kind = create.get("kind")
+            cleanup_request = {"kind": kind, "action": "delete_created", "data": {}}
+            old_wiki_space = (len(requests) == 3 and kind == "wiki-space" and isinstance(requests[0], dict)
+                              and requests[0].get("kind") == kind and requests[0].get("action") == "delete")
+            if (kind not in ("workitem", "wiki-space") or create.get("action") != "create"
+                    or requests[-1] not in (cleanup_request, {**cleanup_request, "id": None})
+                    or (len(requests) != 2 and not old_wiki_space)):
+                raise WorkflowError("清理只能紧跟同批次的创建。可先删除一处已绑定的临时个人空间。")
+            operations = [self.inspect(req, config) for req in requests[:-1]]
+            operations.append({**cleanup_request, "id": None, "before": operations[-1]["data"],
+                               "from_operation": len(operations)})
         else:
             with ThreadPoolExecutor(max_workers=6) as pool:
                 operations = [item for item in pool.map(lambda req: self.inspect(req, config), requests)
                               if item is not None]
         if not operations:
             return {"status": "no_change", "context": context, "operations": []}
-        targets = [(item["kind"], item["id"]) for item in operations if item["action"] == "update"]
+        targets = [(item["kind"], item["id"]) for item in operations if item["action"] in {"update", "delete"}]
         if len(set(targets)) != len(targets):
             raise WorkflowError("同一目标的更新字段请合并为一个动作。")
         batch_id = secrets.token_hex(8)
@@ -724,12 +831,14 @@ class Workflow:
     def authorize_apply_hook(self, batch_id, transport, prompt):
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
-            awaiting_apply = (self.valid_plan(plan, "approved")
+            resumable = self.can_resume_cleanup(plan)
+            awaiting_apply = ((self.valid_plan(plan, "approved") or resumable)
                               and plan.get("approval_source") in {"transcript", "codex_prompt_hook"})
             if (not (self.valid_plan(plan, "pending") or awaiting_apply)
                     or prompt != f"确认 PingCode {batch_id} {plan['digest'][:12]}"):
                 raise WorkflowError("请先在同一会话发送完整的批次确认行。")
-            plan["status"] = "approved"
+            if not resumable:
+                plan["status"] = "approved"
             plan["approval_source"] = "transcript"
             plan["apply_hook"] = {"transport": transport, "until": time.time() + HOOK_TTL}
 
@@ -760,10 +869,29 @@ class Workflow:
         with self.lock("execution", blocking=False):
             return self.apply_approved(batch_id, transport)
 
+    def can_resume_cleanup(self, plan):
+        if (not plan or self.batch_state(plan) not in {"partial", "interrupted"}
+                or not self.valid_plan(plan, plan["status"])):
+            return False
+        operations = plan["body"]["operations"]
+        receipts = plan.get("receipts", [])
+        if not receipts or len(receipts) >= len(operations) or operations[-1]["action"] != "delete_created":
+            return False
+        for entry, operation in zip(receipts, operations):
+            if (entry.get("kind") != operation["kind"] or entry.get("action") != operation["action"]
+                    or entry.get("status") != "verified" or entry.get("write_hook") != "passed"):
+                return False
+            if operation["action"] == "create" and not valid_id(entry.get("id")):
+                return False
+            if operation["action"] == "delete" and entry.get("id") != operation["id"]:
+                return False
+        return True
+
     def apply_approved(self, batch_id, transport):
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
-            if not self.valid_plan(plan, "approved"):
+            resume = self.can_resume_cleanup(plan)
+            if not (resume or self.valid_plan(plan, "approved")):
                 raise WorkflowError("当前会话没有可执行的、在有效期内的确认。")
             if self.host in NATIVE_HOSTS:
                 permit = plan.get("apply_hook", {})
@@ -779,8 +907,10 @@ class Workflow:
             elif self.host == "generic" and plan.get("approval_source") != "terminal":
                 raise WorkflowError("此批次需要用户在交互式终端确认。")
             plan["status"] = "running"
-            plan["receipts"] = []
-        for index, item in enumerate(plan["body"]["operations"]):
+            if not resume:
+                plan["receipts"] = []
+            start = len(plan["receipts"])
+        for index, item in enumerate(plan["body"]["operations"][start:], start=start):
             receipt = {key: item[key] for key in ("kind", "action", "id")}
             if time.time() > plan["body"]["expires"]:
                 self.record(batch_id, {**receipt, "status": "expired"}, replace=False)
@@ -818,16 +948,25 @@ class Workflow:
             plan["receipts"][index] = {**receipt, "status": "sending", "write_hook": "passed"}
             plan["status"] = "sending"
 
+    @staticmethod
+    def write_failure(receipt, error):
+        if isinstance(error, PingCodeHTTPError) and error.status in {401, 403}:
+            return {**receipt, "status": "rejected", "http_status": error.status, "reason": str(error)}
+        return {**receipt, "status": "unknown", "reason": str(error)}
+
     def execute(self, batch_id, index, item, body):
         kind, action, ident, data = (item[key] for key in ("kind", "action", "id", "data"))
         config = self.config()
         receipt = {"kind": kind, "action": action, "id": ident}
         if digest(config) != body["config"]:
             return {**receipt, "status": "conflict", "reason": "项目绑定已修改。"}
-        if action == "delete_created":
-            return self.delete_created(batch_id, index, item, receipt, config)
         try:
-            prepared = self.inspect({key: item[key] for key in ("kind", "action", "id", "data")}, config)
+            if action == "delete_created":
+                ident = self.resolve_created(batch_id, index, item)
+                receipt["id"] = ident
+                prepared = item
+            else:
+                prepared = self.inspect({key: item[key] for key in ("kind", "action", "id", "data")}, config)
         except WorkflowError as error:
             return {**receipt, "status": "conflict", "reason": str(error)}
         if prepared is None:
@@ -838,6 +977,9 @@ class Workflow:
         if action == "comment":
             command = ["comments", "create"]
             data = {"principal_type": resource.comment, "principal_id": ident, **data}
+        elif action in {"delete", "delete_created"}:
+            command = [*resource.command.split(), "delete", ident]
+            data = None
         else:
             command = [*resource.command.split(), "create" if action == "create" else resource.write]
             if ident:
@@ -858,44 +1000,51 @@ class Workflow:
                 return {**receipt, "status": "unknown", "reason": "写入缺少可回查的对象 ID。"}
             receipt["id"] = ident
         except WorkflowError as error:
-            return {**receipt, "status": "unknown", "reason": str(error)}
+            return self.write_failure(receipt, error)
         sent = {**receipt, "status": "sent"}
         self.record(batch_id, sent)
         try:
             response = self.verify(item, ident)
             link = response.get("html_url")
             return {**receipt, "status": "verified", **({"url": link} if isinstance(link, str) else {})}
-        except WorkflowError:
-            return sent
-
-    def delete_created(self, batch_id, index, item, receipt, config):
-        with self.transaction(save=False) as state:
-            created = state["batches"][batch_id]["receipts"][0]
-        ident = created.get("id")
-        if created["action"] != "create" or created["status"] != "verified" or not valid_id(ident):
-            return {**receipt, "status": "conflict", "reason": "未取得已核验的新工作项 ID。"}
-        receipt = {**receipt, "id": ident}
-        try:
-            self.verify({"kind": "workitem", "action": "create", "data": item["before"]}, ident)
-            self.before_write_hook(batch_id, index, item, receipt)
-        except (WorkflowError, OSError, ValueError) as error:
-            detail = str(error) if isinstance(error, WorkflowError) else type(error).__name__
-            return {**receipt, "status": "hook_blocked", "reason": detail}
-        try:
-            self.pc(["pjm", "workitem", "delete", ident], base_url=config["base_url"])
         except WorkflowError as error:
-            return {**receipt, "status": "unknown", "write_hook": "passed", "reason": str(error)}
-        sent = {**receipt, "status": "sent", "write_hook": "passed"}
-        self.record(batch_id, sent)
-        try:
-            self.verify(item, ident)
-        except WorkflowError:
-            return sent
-        return {**sent, "status": "verified"}
+            return {**sent, "reason": str(error)}
+
+    def resolve_created(self, batch_id, index, item):
+        source = item.get("from_operation")
+        if type(source) is not int or source != index:
+            raise WorkflowError("清理动作缺少紧邻的创建记录。")
+        with self.transaction(save=False) as state:
+            created = state["batches"][batch_id]["receipts"][source - 1]
+        ident = created.get("id")
+        if (created["kind"] != item["kind"] or created["action"] != "create"
+                or created["status"] != "verified" or not valid_id(ident)):
+            raise WorkflowError("未取得已核验的新对象 ID。")
+        self.verify({"kind": item["kind"], "action": "create", "data": item["before"]}, ident)
+        if item["kind"] == "wiki-space":
+            self.wiki_space_snapshot(ident)
+        return ident
 
     def verify(self, item, ident):
         kind, action, data = (item[key] for key in ("kind", "action", "data"))
         resource = RESOURCES[kind]
+        if kind == "wiki-space" and action in {"delete", "delete_created"}:
+            try:
+                response = self.pc([*resource.command.split(), "get", ident, "--include-deleted"],
+                                   timeout=CONTEXT_READ_TIMEOUT)
+            except PingCodeHTTPError as error:
+                if error.status != 404 and (error.status, error.code) != (400, "100901"):
+                    raise
+                name = item["before"].get("name")
+                command = ["wiki", "space", "list", "--scope-type", "user", "--include-deleted"]
+                if isinstance(name, str) and name and not name.startswith("-"):
+                    command += ["--keywords", name]
+                self.require_list_match(command, lambda entry: entry.get("id") == ident and entry.get("is_deleted") == 1,
+                                        "已删除空间列表尚未核实此 ID。")
+                return {}
+            if isinstance(response, dict) and response.get("id") == ident and response.get("is_deleted") == 1:
+                return response
+            raise WorkflowError("读回尚未确认 Wiki 空间已删除。")
         if action == "delete_created":
             try:
                 response = self.pc(["pjm", "workitem", "get", ident, "--include-deleted"],
@@ -945,10 +1094,27 @@ class Workflow:
             batch = state.get("batches", {}).get(batch_id)
             if not batch or batch["body"]["config"] != digest(self.config()):
                 raise WorkflowError("未找到此批次或项目绑定已变化。")
+            # The execution lock proves no writer is still active. A checking receipt
+            # precedes the durable sending marker, so no request could have been sent.
+            if batch["status"] == "checking":
+                batch["receipts"].pop()
+                batch["status"] = "interrupted"
+            elif batch["status"] == "running":
+                batch["status"] = "interrupted"
+            receipts = batch.get("receipts", [])
+            if receipts and batch["status"] in {"sending", "unknown"}:
+                last = receipts[-1]
+                if last["action"] in {"create", "comment"}:
+                    detail = last.get("reason")
+                    hint = "缺少远端回执 ID，无法自动回查。请先核对远端是否已创建该记录；核实前不要重发。"
+                    if not detail or hint not in detail:
+                        last["reason"] = f"{detail} {hint}" if detail else hint
+                    last["status"] = batch["status"] = "unknown"
             pending = [(index, entry, batch["body"]["operations"][index])
-                       for index, entry in enumerate(batch.get("receipts", []))
+                       for index, entry in enumerate(receipts)
                        if entry["status"] == "sent" or
-                       (entry["status"] in {"unknown", "sending"} and entry.get("action") in {"update", "delete_created"})]
+                       (entry["status"] in {"unknown", "sending"}
+                        and entry.get("action") in {"update", "delete", "delete_created"})]
         for index, entry, operation in pending:
             try:
                 self.verify(operation, entry["id"])
@@ -957,15 +1123,28 @@ class Workflow:
             with self.transaction() as state:
                 saved = state["batches"][batch_id]
                 if saved["receipts"][index] == entry:
-                    saved["receipts"][index] = {**entry, "status": "verified"}
+                    verified = {**entry, "status": "verified"}
+                    verified.pop("reason", None)
+                    saved["receipts"][index] = verified
                     if index == len(saved["receipts"]) - 1:
-                        saved["status"] = "verified"
+                        saved["status"] = "partial" if self.unattempted(saved) else "verified"
         return self.status(batch_id)
 
     @staticmethod
     def unattempted(plan):
+        receipts = plan.get("receipts", [])
+        attempted = len(receipts)
+        if receipts and receipts[-1]["status"] == "expired":
+            attempted -= 1
         return [{"kind": item["kind"], "action": item["action"], "id": item["id"]}
-                for item in plan["body"]["operations"][len(plan.get("receipts", [])):]]
+                for item in plan["body"]["operations"][attempted:]]
+
+    @staticmethod
+    def batch_state(plan):
+        status = plan["status"]
+        if status in {"verified", "no_change"} and len(plan.get("receipts", [])) < len(plan["body"]["operations"]):
+            return "partial"
+        return status
 
     def status(self, batch_id=None):
         with self.transaction(save=False) as state:
@@ -973,9 +1152,12 @@ class Workflow:
             if batch_id is not None and batch_id not in batches:
                 raise WorkflowError("未找到当前会话中的批次。")
             keys = [batch_id] if batch_id else sorted(batches, key=lambda key: batches[key].get("created_at", 0))[-20:]
-            return {"batches": [{"id": key, "status": batches[key]["status"],
-                                  "receipts": batches[key].get("receipts", []),
-                                  "unattempted": self.unattempted(batches[key])} for key in keys]}
+            rows = []
+            for key in keys:
+                plan = batches[key]
+                rows.append({"id": key, "status": self.batch_state(plan), "receipts": plan.get("receipts", []),
+                             "unattempted": self.unattempted(plan)})
+            return {"batches": rows}
 
 
 READ_ACTIONS = {"get", "list", "search", "get-content", "list-versions", "get-version",
@@ -1011,7 +1193,8 @@ def protected_command(command, api_host=""):
             if (executable == "curl" and len(args) == 1 and args[0].startswith("https://")):
                 continue
             return True
-        if args and args[0] in {"--version", "-V", "--help", "-h", "doctor", "whoami"}:
+        if args and (args[0] in {"--version", "-V", "doctor", "whoami", "login"}
+                     or (len(args) <= 4 and args[-1] in {"--help", "-h"})):
             continue
         if len(args) >= 2 and args[0:2] == ["config", "get"]:
             continue
@@ -1040,7 +1223,7 @@ def release_ids(record):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--root", type=Path)
     parser.add_argument("--session", required=True)
     parser.add_argument("--host", default="generic")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1063,7 +1246,13 @@ def main():
     comments.add_argument("id")
     comments.add_argument("--page", type=int, default=0)
     args = parser.parse_args()
-    core = Workflow(args.root, default_home(), args.host, args.session)
+    home = default_home()
+    directory = args.root or Path.cwd()
+    if args.command == "bind" and args.root is not None:
+        root = args.root
+    else:
+        root = bound_root(directory, home) or (git_root(directory) if args.command == "bind" else directory)
+    core = Workflow(root, home, args.host, args.session)
     try:
         if args.command in {"bind", "prepare"}:
             body = json.loads(args.file.read_text())
