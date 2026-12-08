@@ -21,7 +21,7 @@ git clone https://github.com/Keye3Tuido/pingcode-workflow-mcp.git
 }
 ```
 
-标准工具调用传本地 `project` 绝对路径和客户端可稳定提供的 `session_id`。服务按仓库保存共享审批批次。读取和预览可直接使用。写入时，客户端需支持 MCP 表单 `elicitation/create`，并把表单交给当前用户。核实客户端行为后，在该 MCP 服务的环境配置中设置 `PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL=1`，然后重新连接。`bootstrap.approval_dialog` 报告服务器配置和客户端声明的表单能力是否齐备。宿主无法展示表单时，仍可读取和预览。
+项目工具使用本地 `project` 绝对路径和客户端可稳定提供的 `session_id`。服务按仓库保存共享审批批次。写入时，客户端需支持标准 MCP 表单 `elicitation/create`，并把表单交给当前用户。确认客户端的审批设置要求用户本人核对后，在该 MCP 服务的环境配置中设置 `PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL=1`，然后重新连接。首次接入或变更审批设置后，在实际使用的对话里调用 `probe_approval` 验证表单往返。 [MCP 表单规范](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)
 
 ## 绑定一个开发目录
 
@@ -45,6 +45,7 @@ python3 /absolute/path/pingcode-workflow-mcp/scripts/workflow.py bind /path/to/b
 | 工具 | 用法 |
 | --- | --- |
 | `bootstrap` | 恢复监视变化和批次状态，可选加载命名对象组。服务首次遇到该会话时自动检查更新。复用同一项目 5 秒内成功刷新的结果 |
+| `probe_approval` | 用当前 `session_id` 验证对话表单。用户在表单中粘贴检查行。检查行仅用于诊断，工具只访问 MCP 连接 |
 | `read_context` | 并行读取命名对象组、明确 ID 和一层关联。摘要包含对象所属项目、产品、空间或测试库的已知 ID。可选 `relations: true` 查询官方跨资源关联首屏 |
 | `read_resource` | 按 ID 或指定父范围读取完整内容、分页和评论。用 `kind: project` 和 `action: list` 分页查项目，可传 `keywords`，列表包含归档项目。用 `attachments` 分页列附件，用 `attachment` 加 `attachment_id` 读取详情。评论附件可提供 `comment_id` |
 | `prepare_changes` | 生成按仓库共享的批次预览和可复制确认行 |
@@ -53,7 +54,11 @@ python3 /absolute/path/pingcode-workflow-mcp/scripts/workflow.py bind /path/to/b
 | `check_for_updates` | 主动检查发布源并下载经校验的新版 |
 | `authorization_guide` | 按读取范围和写入动作生成令牌勾选清单及可打开的授权入口 |
 
-同一任务只准备一份预览。用 `review_changes` 展示整批变更。用户在表单中核对并输入确认行后，工具直接返回逐项回执。关闭、拒绝、自动审核响应或确认行不匹配时，批次保留待确认。用户仅批准其中一部分时，生成只含该部分的新批次。已授权动作依次执行，故障时停止后续写入并列出未尝试目标。
+`bootstrap.approval_dialog` 中的 `trusted` 和 `form_advertised` 分别表示服务已开启审批及客户端声明支持表单。`status` 记录当前连接与会话的最近回包。`not_checked` 表示还未观察到回包，`verified` 表示已收到正确确认行。换连接后重新建立观察。日常写入直接审核整批，审批探测仅用于初次接入、审批设置变更和异常排查。
+
+同一任务只准备一份预览。用 `review_changes` 展示整批变更。用户在表单中核对并输入确认行后，工具直接返回逐项回执。用户仅批准其中一部分时，生成只含该部分的新批次。已授权动作依次执行，故障时停止后续写入并列出未尝试目标。
+
+审批失败时，查看工具返回的 `status` 或 `approval_dialog`。`disabled` 需核对服务的审批设置，`unsupported` 需使用能显示 MCP 表单的客户端。`decline` 或 `cancel` 可能来自用户，也可能来自客户端策略。若用户未看到表单，检查客户端是否允许在当前对话中弹出 MCP 表单，调整设置后再调用 `probe_approval`。`host_error` 表示客户端返回协议错误，`timed_out` 表示探测超时，`automatic_response` 表示客户端标记为自动审核，`invalid_response` 表示确认行缺失或不符。审批失败时批次保持待确认。已有批次先查 `batch_status`，用户拒绝或取消后停止弹窗。
 
 写入返回 HTTP 400、401 或 403 时，回执标记为 `rejected`。回执包含 HTTP 状态，并在 PingCode 提供可用 JSON 错误信息时记录错误码、请求 ID 和经过筛选的错误消息。回读已发送的动作后，仍有未执行动作的批次标记为 `partial`。如果进程在发送请求前中断，`reconcile_batch` 会标记为 `interrupted`，并将该动作列回 `unattempted`。两种批次都显示在同一会话的 `bootstrap.pending` 中。核对 `receipts` 和 `unattempted`，普通批次需要为剩余动作重新预览和确认。
 
@@ -79,7 +84,7 @@ python3 /absolute/path/pingcode-workflow-mcp/scripts/workflow.py bind /path/to/b
 uv run --with 'mcp==1.26.0' --with 'pydantic-settings==2.13.1' python -B -m unittest discover -s tests -v
 ```
 
-联调测试通过真正的 MCP stdio 客户端调用服务，用隔离的 `pc` 测试替身提供对象和 HTTP 故障。测试覆盖多种业务对象的一次确认、无人工表单、跨会话读取回执、重复执行与写入后响应丢失。发布前在对话内用隔离对象实际核验确认、写入和回执。
+联调测试通过真正的 MCP stdio 客户端调用服务，用隔离的 `pc` 测试替身提供对象和 HTTP 故障。测试覆盖客户端声明支持但拒绝表单、协议错误、自动回包、会话隔离、多对象一次确认、跨会话读取回执、重复执行和写入后响应丢失。发布前先在验收对话运行 `probe_approval`，再用隔离对象实际核验确认、写入和回执。
 
 ## Skill 更新
 

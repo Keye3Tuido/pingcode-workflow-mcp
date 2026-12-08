@@ -17,6 +17,7 @@ import time
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from mcp import McpError
 from mcp.server.fastmcp import Context, FastMCP
@@ -40,10 +41,13 @@ server = FastMCP("pingcode_workflow_mcp", instructions=(
     "or a permission error never authorizes a CLI or browser write. "
     "Read the current task's work items, requirements, releases, "
     "Wiki and test records with read_context. At review, acceptance, release or a material change, "
-    "assess all linked resources. Call prepare_changes and, when "
-    "bootstrap reports approval_dialog=true, call review_changes to show the full preview and copyable "
-    "confirmation in the conversation. The dialog response executes the batch directly. If a form cannot "
-    "be displayed to the user, report that and leave the batch unexecuted. Report individual receipts and reconcile "
+    "assess all linked resources. Use probe_approval at initial setup, after changes to client approval settings, "
+    "or when an approval form unexpectedly fails to appear. bootstrap reports advertised form support separately "
+    "from the last observed response. If the check fails, report its result before preparing a live write batch. "
+    "Do not automatically reopen a declined or cancelled form. Use "
+    "prepare_changes and review_changes to show the full preview and copyable confirmation in one conversation "
+    "form per batch. The dialog response executes the batch directly. If the client cannot display the form, "
+    "report the diagnostic and leave the batch unexecuted. Report individual receipts and reconcile "
     "uncertain outcomes without retrying writes. "
     "For setup or authorization errors use authorization_guide and show its clickable settings link "
     "and required scopes together. Set open_page=true when the user asks to open authorization. "
@@ -74,16 +78,69 @@ class PermissionChange(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
-class BatchConfirmation(BaseModel):
-    confirmation: str = Field(title="确认行", description="请核对本次变更后，粘贴完整的批次确认行。")
+class ConfirmationForm(BaseModel):
+    confirmation: str = Field(title="确认行", description="请粘贴提示中的完整确认行。")
 
 
-def approval_dialog_available(ctx):
+approval_results = WeakKeyDictionary()
+approval_messages = {
+    "disabled": "写入审批未启用。确认客户端会把表单交给当前用户后，设置 PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL=1 并重新连接。",
+    "unsupported": "客户端未声明支持 MCP 表单。请使用能在对话中显示 MCP 表单的客户端。",
+    "not_checked": "客户端已声明表单能力，当前连接与会话尚无实际回包。",
+    "verified": "当前连接与会话已收到正确的表单确认行。",
+    "decline": "客户端返回拒绝。MCP 回包无法区分用户拒绝与客户端策略拦截。若没有看到表单，请核对客户端的对话审批设置。",
+    "cancel": "客户端返回取消。若没有看到表单，请核对客户端的对话审批设置。",
+    "host_error": "客户端未能完成 MCP 表单请求。请核对客户端的表单支持及对话审批设置。",
+    "automatic_response": "客户端标记了自动回包。请使用能把表单交给当前用户的审批设置。",
+    "invalid_response": "确认行缺失或不符。看到表单时，请粘贴该表单中给出的完整确认行。",
+    "timed_out": "等待审批探测回包超时。请检查客户端是否显示了表单。",
+    "expired": "等待表单确认时批次已过期。请重新预览。",
+}
+
+
+def approval_dialog(ctx, session_id):
     client = ctx.session.client_params
     capability = client.capabilities.elicitation if client is not None else None
     # An empty elicitation capability was how older clients advertised form support.
-    return (os.environ.get("PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL") == "1" and capability is not None
-            and (capability.form is not None or capability.url is None))
+    advertised = capability is not None and (capability.form is not None or capability.url is None)
+    trusted = os.environ.get("PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL") == "1"
+    if not trusted:
+        status = "disabled"
+    elif not advertised:
+        status = "unsupported"
+    else:
+        status = approval_results.get(ctx.session, {}).get(session_id, "not_checked")
+    return {"trusted": trusted, "form_advertised": advertised, "status": status, "message": approval_messages[status]}
+
+
+def record_approval(ctx, session_id, status):
+    results = approval_results.setdefault(ctx.session, OrderedDict())
+    results[session_id] = status
+    results.move_to_end(session_id)
+    if len(results) > 64:
+        results.popitem(last=False)
+    return approval_dialog(ctx, session_id)
+
+
+async def request_confirmation(ctx, message, confirmation, timeout, timeout_status):
+    schema = ConfirmationForm.model_json_schema()
+    # The MCP form schema allows titles on fields, but not on the root object.
+    schema.pop("title", None)
+    try:
+        response = await asyncio.wait_for(ctx.session.elicit_form(message, schema, ctx.request_id), timeout=timeout)
+    except asyncio.TimeoutError:
+        return timeout_status
+    except McpError:
+        return "host_error"
+    if (response.meta or {}).get("approvals_reviewer") == "auto_review":
+        return "automatic_response"
+    if response.action != "accept":
+        return response.action
+    try:
+        entered = ConfirmationForm.model_validate(response.content).confirmation
+    except ValidationError:
+        return "invalid_response"
+    return "verified" if entered.strip() == confirmation else "invalid_response"
 
 
 update_lock = Lock()
@@ -173,7 +230,7 @@ def bootstrap(ctx: Context, project: str, session_id: str, context: str | None =
     """Check for updates on the first call in a session, then refresh watched resources and recover batches."""
     def run(engine):
         result = {"project": str(engine.root), "session_id": session_id,
-                  "update": session_update(engine.root, session_id), "approval_dialog": approval_dialog_available(ctx)}
+                  "update": session_update(engine.root, session_id), "approval_dialog": approval_dialog(ctx, session_id)}
         if not engine.binding.is_file():
             source = Path(__file__).resolve().parents[1]
             return {**result, "status": "unbound", "discovery": discovery_hints(engine.root), "binding": {
@@ -186,6 +243,18 @@ def bootstrap(ctx: Context, project: str, session_id: str, context: str | None =
         return {**result, **refresh, "context": engine.context(context)}
 
     return invoke("bootstrap", project, session_id, run, allow_unbound=True)
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def probe_approval(ctx: Context, session_id: str = Field(min_length=1, max_length=256)) -> dict[str, Any]:
+    """Test whether a standard MCP form reaches the user in this conversation. Does not access PingCode."""
+    dialog = approval_dialog(ctx, session_id)
+    if not (dialog["trusted"] and dialog["form_advertised"]):
+        return dialog
+    confirmation = f"检查 PingCode {uuid4().hex[:12]}"
+    message = "这是对话审批测试，不会读取或修改 PingCode。看到表单后请粘贴这一行。\n" + confirmation
+    status = await request_confirmation(ctx, message, confirmation, timeout=120, timeout_status="timed_out")
+    return record_approval(ctx, session_id, status)
 
 
 @server.tool(annotations=READ)
@@ -238,32 +307,17 @@ def prepare_changes(project: str, session_id: str, changes: list[Change],
 @server.tool(annotations=WRITE)
 async def review_changes(ctx: Context, project: str, session_id: str, batch_id: str) -> dict[str, Any]:
     """Show a user approval dialog in the conversation and execute its batch after confirmation."""
-    if not approval_dialog_available(ctx):
-        return {"id": batch_id, "approval": "unavailable"}
+    dialog = approval_dialog(ctx, session_id)
+    if not (dialog["trusted"] and dialog["form_advertised"]):
+        return {"id": batch_id, "approval": "unavailable", "approval_dialog": dialog}
     preview = invoke("review_changes", project, session_id, lambda engine: engine.review_preview(batch_id))
     message = "核对本批全部 PingCode 变更并输入完整确认行。\n" + json.dumps(preview, ensure_ascii=False, indent=2)
-    form_schema = BatchConfirmation.model_json_schema()
-    # The MCP form schema allows titles on fields, but not on the root object.
-    form_schema.pop("title", None)
-    try:
-        response = await asyncio.wait_for(
-            ctx.session.elicit_form(message, form_schema, ctx.request_id),
-            timeout=max(0, preview["expires"] - time.time()),
-        )
-    except TimeoutError:
-        return {"id": batch_id, "approval": "expired"}
-    except McpError:
-        return {"id": batch_id, "approval": "unavailable"}
-    if response.action != "accept":
-        return {"id": batch_id, "approval": response.action}
-    if (response.meta or {}).get("approvals_reviewer") == "auto_review":
-        return {"id": batch_id, "approval": "automatic_response"}
-    try:
-        confirmation = BatchConfirmation.model_validate(response.content).confirmation
-    except ValidationError:
-        return {"id": batch_id, "approval": "invalid_response"}
-    if confirmation.strip() != preview["confirmation"]:
-        return {"id": batch_id, "approval": "invalid_response"}
+    confirmation = preview["confirmation"]
+    status = await request_confirmation(ctx, message, confirmation,
+                                        timeout=max(0, preview["expires"] - time.time()), timeout_status="expired")
+    dialog = record_approval(ctx, session_id, status)
+    if status != "verified":
+        return {"id": batch_id, "approval": status, "approval_dialog": dialog}
     return await asyncio.to_thread(invoke, "review_changes", project, session_id,
                                    lambda engine: engine.apply_dialog_confirmation(batch_id, confirmation))
 
