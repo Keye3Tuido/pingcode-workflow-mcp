@@ -227,15 +227,18 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
             await client.initialize()
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            self.assertEqual(len(tools), 9)
             self.assertTrue(tools["read_context"].annotations.readOnlyHint)
             self.assertFalse(tools["apply_changes"].annotations.readOnlyHint)
+            self.assertTrue(tools["review_changes"].annotations.destructiveHint)
+            self.assertEqual(set(tools["review_changes"].inputSchema["properties"]),
+                             {"project", "session_id", "host", "batch_id"})
             updates = await client.call_tool("check_for_updates", {})
             self.assertEqual(updates.structuredContent["status"], "disabled")
             unbound = (await client.call_tool("bootstrap", {
                 "project": str(self.directory / "unbound"), "session_id": "unbound-start", "host": "generic",
             })).structuredContent
             self.assertEqual(unbound["status"], "unbound")
+            self.assertFalse(unbound["approval_dialog"])
             self.assertIn("bind", unbound["binding"]["command"])
             self.assertEqual(unbound["update"]["status"], "disabled")
             new_repo = self.directory / "new checkout"
@@ -390,6 +393,155 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.structuredContent["receipts"][0]["write_hook"], "passed")
             self.assertTrue((await client.call_tool("apply_changes", args)).isError)
             self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["workitem"])
+
+    async def test_project_approval_executes_once_from_the_conversation(self):
+        creator = {"project": str(self.project), "session_id": str(uuid4()), "host": "generic"}
+        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")],
+                                       env={**self.env, "PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL": "1"})
+        responses = iter((
+            ElicitResult(action="decline"), ElicitResult(action="cancel"),
+            ElicitResult(action="accept", content={"confirmation": "incomplete"}),
+        ))
+        prompts = []
+
+        async def present_to_user(context, request):
+            self.assertFalse((self.store / "writes.log").exists())
+            self.assertEqual(set(request.requestedSchema), {"type", "properties", "required"})
+            self.assertEqual(request.requestedSchema["required"], ["confirmation"])
+            self.assertEqual(request.requestedSchema["properties"]["confirmation"]["type"], "string")
+            prompts.append(request.message)
+            if len(prompts) == 4:
+                return ElicitResult(action="accept", content={"confirmation": confirmation},
+                                    _meta={"approvals_reviewer": "auto_review"})
+            return next(responses, ElicitResult(action="accept", content={"confirmation": confirmation}))
+
+        async with stdio_client(params) as (read, write), ClientSession(
+            read, write, elicitation_callback=present_to_user
+        ) as client:
+            await client.initialize()
+            draft = await client.call_tool("prepare_changes", {**creator, "approval": "user", "changes": [
+                {"kind": "workitem", "action": "update", "id": "w1", "data": {"title": "Reviewed"}},
+                {"kind": "idea", "action": "update", "id": "i1", "data": {"title": "Reviewed idea"}},
+            ]})
+            self.assertFalse(draft.isError, draft.content)
+            plan = draft.structuredContent
+            self.assertEqual(plan["approval"], "user")
+            self.assertNotIn("review_command", plan)
+            confirmation = plan["confirmation"]
+            session = str(uuid4())
+            args = {**creator, "host": "codex", "session_id": session, "batch_id": plan["id"]}
+            transcript = self.directory / f"{session}.jsonl"
+            self.confirmation("codex", session, transcript, confirmation)
+            self.event("codex", "UserPromptSubmit", session, prompt=confirmation, transcript_path=str(transcript))
+            self.assertTrue((await client.call_tool("apply_changes", args)).isError)
+            refreshed = await client.call_tool("bootstrap", {key: args[key] for key in creator})
+            self.assertTrue(refreshed.structuredContent["approval_dialog"])
+            self.assertIn({"id": plan["id"], "status": "pending"}, refreshed.structuredContent["pending"])
+
+            for expected in ("decline", "cancel", "invalid_response", "automatic_response"):
+                response = await client.call_tool("review_changes", args)
+                self.assertFalse(response.isError, response.content)
+                self.assertEqual(response.structuredContent["approval"], expected)
+                self.assertFalse((self.store / "writes.log").exists())
+            applied = await client.call_tool("review_changes", args)
+            self.assertFalse(applied.isError, applied.content)
+            self.assertEqual(applied.structuredContent["status"], "verified")
+            self.assertEqual(len(prompts), 5)
+            self.assertTrue(all(confirmation in message and '\"title\": \"Before\"' in message
+                                and '\"title\": \"Reviewed idea\"' in message for message in prompts))
+            status = (await client.call_tool("batch_status", args)).structuredContent["batches"][0]
+            self.assertEqual([row["write_hook"] for row in status["receipts"]], ["passed", "passed"])
+            reconciled = (await client.call_tool("reconcile_batch", args)).structuredContent["batches"][0]
+            self.assertEqual(reconciled, status)
+            self.assertTrue((await client.call_tool("review_changes", args)).isError)
+            self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["workitem", "idea"])
+
+    async def test_dialog_approval_requires_a_trusted_form_host(self):
+        base = {"project": str(self.project), "session_id": str(uuid4()), "host": "codex"}
+        for trust, can_display in (("0", True), ("1", False)):
+            async def automatic_response(context, request):
+                self.fail("A client capability alone must not select the approval path")
+
+            params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")],
+                                           env={**self.env, "PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL": trust})
+            options = {"elicitation_callback": automatic_response} if can_display else {}
+            async with stdio_client(params) as (read, write), ClientSession(read, write, **options) as client:
+                await client.initialize()
+                draft = await client.call_tool("prepare_changes", {**base, "approval": "user", "changes": [
+                    {"kind": "workitem", "action": "update", "id": "w1", "data": {"title": "Reviewed"}},
+                ]})
+                args = {**base, "batch_id": draft.structuredContent["id"]}
+                result = await client.call_tool("review_changes", args)
+                self.assertFalse(result.isError, result.content)
+                self.assertEqual(result.structuredContent["approval"], "unavailable")
+                self.assertFalse((self.store / "writes.log").exists())
+
+    async def test_segmented_codex_confirmation_uses_current_session_segment(self):
+        session = str(uuid4())
+        sessions = self.directory / "sessions"
+        date_dir = sessions / "2026" / "12" / "31"
+        date_dir.mkdir(parents=True)
+        original = date_dir / f"rollout-2026-12-31T23-40-00-{session}.jsonl"
+        transcript = date_dir / f"rollout-2026-12-31T23-50-00-{session}_{uuid4()}.jsonl"
+        next_segment = (sessions / "2027" / "01" / "01" /
+                        f"rollout-2027-01-01T00-01-00-{session}_{uuid4()}.jsonl")
+        next_segment.parent.mkdir(parents=True)
+        base = {"project": str(self.project), "session_id": session, "host": "codex"}
+        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")], env=self.env)
+
+        def record(path, session_id, prompt):
+            meta = {"type": "session_meta", "payload": {"id": session_id, "session_id": session_id}}
+            message = ""
+            if prompt is not None:
+                self.confirmation("codex", session, path, prompt)
+                message = path.read_text()
+            path.write_text(json.dumps(meta) + "\n" + message)
+
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            record(original, session, "Start task")
+            for source, initial_segment in (("UserPromptSubmit", transcript), ("PreToolUse", original)):
+                with self.subTest(source=source):
+                    plan = (await client.call_tool("prepare_changes", {**base, "changes": [
+                        {"kind": "workitem", "action": "update", "id": "w1", "data": {"title": source}},
+                    ]})).structuredContent
+                    args = {**base, "batch_id": plan["id"]}
+                    prompt = plan["confirmation"]
+
+                    def authorize(path):
+                        return self.event("codex", "PreToolUse", session, transcript_path=str(path),
+                                          tool_name="mcp__pingcode_workflow_mcp__apply_changes", tool_input=args)
+
+                    if source == "UserPromptSubmit":
+                        self.event("codex", source, session, prompt=prompt, transcript_path=str(initial_segment))
+                    record(initial_segment, session, prompt)
+                    rejected = (
+                        ("wrong session", str(uuid4()), prompt, ""),
+                        ("empty", session, None, ""),
+                        ("revoked", session, "Cancel the write", ""),
+                        ("incomplete record", session, prompt, '{"type":"response_item"'),
+                    )
+                    for reason, latest_session, latest_prompt, tail in rejected:
+                        record(next_segment, latest_session, latest_prompt)
+                        if tail:
+                            with next_segment.open("a") as log:
+                                log.write(tail)
+                        if source == "PreToolUse":
+                            result = authorize(initial_segment)
+                            self.assertEqual(result.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", reason)
+                        self.assertTrue((await client.call_tool("apply_changes", args)).isError, reason)
+                        workitem = json.loads((self.store / "workitem-w1.json").read_text())
+                        self.assertNotEqual(workitem["title"], source)
+
+                    record(next_segment, session, prompt)
+                    if source == "PreToolUse":
+                        self.assertEqual(authorize(next_segment), {})
+                    result = await client.call_tool("apply_changes", args)
+                    self.assertFalse(result.isError, result.content)
+                    self.assertEqual(result.structuredContent["status"], "verified")
+                    self.assertEqual(result.structuredContent["receipts"][0]["write_hook"], "passed")
+                    self.assertTrue((await client.call_tool("apply_changes", args)).isError)
+            self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["workitem", "workitem"])
 
     async def test_testcase_write_and_failed_readback_recovery_through_mcp(self):
         session = str(uuid4())

@@ -257,11 +257,60 @@ def git_root(path):
     return Path(result.stdout.rstrip("\n")).resolve() if result.returncode == 0 else path
 
 
+def codex_transcript(path, session):
+    rollout = re.compile(rf"rollout-(\d{{4}}-\d\d-\d\dT\d\d-\d\d-\d\d)-{session}"
+                         r"(?:_[0-9a-fA-F-]{36})?\.jsonl")
+    match = rollout.fullmatch(path.name)
+    if match is None:
+        return path if not path.name.startswith("rollout-") and path.stem.endswith(session) else None
+
+    def belongs_to_session(candidate):
+        try:
+            with candidate.open("rb") as log:
+                row = json.loads(log.readline(2 * 1024 * 1024))
+        except (ValueError, OSError):
+            return False
+        if not isinstance(row, dict) or row.get("type") != "session_meta":
+            return False
+        meta = row.get("payload")
+        return (isinstance(meta, dict) and meta.get("id") == session
+                and meta.get("session_id", session) == session)
+
+    if not belongs_to_session(path):
+        return None
+    # Codex stores rollouts under YYYY/MM/DD. A confirmation can outlive its original date directory.
+    name_glob = f"rollout-*-{session}*.jsonl"
+    date_parts = match[1].split("T")[0].split("-")
+    if list(path.parent.parts[-3:]) == date_parts:
+        candidates = path.parents[3].glob(f"*/*/*/{name_glob}")
+    else:
+        candidates = path.parent.glob(name_glob)
+
+    latest, timestamp, ambiguous = path, match[1], False
+    for candidate in candidates:
+        segment = rollout.fullmatch(candidate.name)
+        if segment is None or candidate == path:
+            continue
+        if segment[1] > timestamp:
+            latest, timestamp, ambiguous = candidate, segment[1], False
+        elif segment[1] == timestamp:
+            ambiguous = True
+    if ambiguous or (latest != path and not belongs_to_session(latest)):
+        return None
+    return latest
+
+
 def latest_user_message(host, transcript, session):
     if not isinstance(transcript, str):
         return None
     path = Path(transcript)
-    if not path.is_absolute() or not re.fullmatch(r"[0-9a-fA-F-]{36}", session) or not path.stem.endswith(session):
+    if not path.is_absolute() or not re.fullmatch(r"[0-9a-fA-F-]{36}", session):
+        return None
+    if host == "codex":
+        path = codex_transcript(path, session)
+        if path is None:
+            return None
+    elif not path.stem.endswith(session):
         return None
     with path.open("rb") as log:
         end = log.seek(0, 2)
@@ -273,6 +322,8 @@ def latest_user_message(host, transcript, session):
             try:
                 row = json.loads(line)
             except ValueError:
+                if host == "codex":
+                    return None
                 continue
             if not isinstance(row, dict):
                 continue
@@ -307,15 +358,24 @@ def latest_user_message(host, transcript, session):
 
 
 class Workflow:
-    def __init__(self, root, home, host, session, *, unbound_read=False):
+    def __init__(self, root, home, host, session, *, unbound_read=False, project_approval=False):
         self.root = Path(root).resolve()
         self.home = Path(home).expanduser()
         self.host = host
         self.session = session
         self.unbound_read = unbound_read
+        self.project_approval = project_approval
         self.project_dir = self.home / digest(str(self.root))[:24]
-        self.state = self.project_dir / (digest([host, session])[:24] + ".json")
+        self.state = self.project_dir / ("approvals.json" if project_approval else digest([host, session])[:24] + ".json")
         self.binding = self.project_dir / "binding.json"
+
+    def project_review(self):
+        return Workflow(self.root, self.home, "generic", None, project_approval=True)
+
+    def batch_workflow(self, batch_id):
+        review = self.project_review()
+        with review.transaction(save=False) as state:
+            return review if batch_id in state.get("batches", {}) else self
 
     @contextmanager
     def lock(self, name, blocking=True):
@@ -890,8 +950,9 @@ class Workflow:
         if len(set(targets)) != len(targets):
             raise WorkflowError("同一目标的更新字段请合并为一个动作。")
         batch_id = secrets.token_hex(8)
-        body = {"operations": operations, "config": digest(config), "root": str(self.root),
-                "host": self.host, "session": self.session, "expires": int(time.time()) + TTL,
+        scope = {"approval_scope": "project"} if self.project_approval else {"host": self.host, "session": self.session}
+        body = {**scope, "operations": operations, "config": digest(config), "root": str(self.root),
+                "expires": int(time.time()) + TTL,
                 "version": APPROVAL_VERSION, "context": context}
         signature = digest(body)
         with self.transaction() as state:
@@ -907,7 +968,7 @@ class Workflow:
                 "operations": operations}
 
     def confirm(self, prompt, source="user_prompt", transcript=None):
-        if not isinstance(prompt, str):
+        if self.project_approval or not isinstance(prompt, str):
             return False
         match = CONFIRMATION.fullmatch(prompt.strip())
         if match is None:
@@ -938,24 +999,42 @@ class Workflow:
             plan["apply_hook"] = {"transport": transport, "until": time.time() + HOOK_TTL}
 
     def review(self, batch_id):
+        if self.project_approval:
+            raise WorkflowError("请用 review_changes 在对话内审核该批次。")
         if self.host != "generic" or not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise WorkflowError("请从用户自己的交互式终端审核此批次。")
-        with self.transaction(save=False) as state:
-            plan = state.get("batches", {}).get(batch_id)
-            if not self.valid_plan(plan, "pending"):
-                raise WorkflowError("当前会话没有可审核的、在有效期内的批次。")
-            preview = {"base_url": self.config()["base_url"], "operations": plan["body"]["operations"],
-                       "confirmation": f"确认 PingCode {batch_id} {plan['digest'][:12]}"}
+        preview = self.review_preview(batch_id)
         print(json.dumps(preview, ensure_ascii=False, indent=2))
         prompt = input("请核对以上变更。如同意，请输入上面完整的确认行。\n> ")
         if not self.confirm(prompt, source="terminal"):
             raise WorkflowError("没有收到匹配本批次的确认。")
         return self.apply(batch_id)
 
+    def review_preview(self, batch_id):
+        with self.transaction(save=False) as state:
+            plan = state.get("batches", {}).get(batch_id)
+            resume = self.project_approval and self.can_resume_cleanup(plan)
+            if not (resume or self.valid_plan(plan, "pending")):
+                raise WorkflowError("没有可审核的、在有效期内的批次。请先查看批次状态。")
+            start = len(plan["receipts"]) if resume else 0
+            return {"project": str(self.root), "base_url": self.config()["base_url"],
+                    "operations": plan["body"]["operations"][start:],
+                    **({"verified_receipts": plan["receipts"]} if resume else {}),
+                    "expires": plan["body"]["expires"],
+                    "confirmation": f"确认 PingCode {batch_id} {plan['digest'][:12]}"}
+
+    def apply_dialog_confirmation(self, batch_id, prompt):
+        match = CONFIRMATION.fullmatch(prompt.strip())
+        if not self.project_approval or match is None or match[1] != batch_id:
+            raise WorkflowError("没有收到匹配本批次的对话确认。")
+        with self.lock("execution", blocking=False):
+            return self.apply_approved(batch_id, "mcp_dialog", confirmation_digest=match[2])
+
     def valid_plan(self, plan, status):
         return (plan is not None and plan["status"] == status and digest(plan["body"]) == plan["digest"]
                 and plan["body"].get("version") == APPROVAL_VERSION
-                and plan["body"]["host"] == self.host and plan["body"]["session"] == self.session
+                and (plan["body"].get("approval_scope") == "project" if self.project_approval else
+                     plan["body"].get("host") == self.host and plan["body"].get("session") == self.session)
                 and plan["body"]["root"] == str(self.root)
                 and plan["body"]["config"] == digest(self.config())
                 and plan["body"]["expires"] >= time.time())
@@ -982,13 +1061,18 @@ class Workflow:
                 return False
         return True
 
-    def apply_approved(self, batch_id, transport):
+    def apply_approved(self, batch_id, transport, confirmation_digest=None):
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
             resume = self.can_resume_cleanup(plan)
-            if not (resume or self.valid_plan(plan, "approved")):
+            if self.project_approval:
+                if (transport != "mcp_dialog" or not (resume or self.valid_plan(plan, "pending"))
+                        or confirmation_digest != plan["digest"][:12]):
+                    raise WorkflowError("批次确认不匹配、已处理或已过期。请先查看批次状态。")
+                plan["approval_source"] = "mcp_dialog"
+            elif not (resume or self.valid_plan(plan, "approved")):
                 raise WorkflowError("当前会话没有可执行的、在有效期内的确认。")
-            if self.host in NATIVE_HOSTS:
+            elif self.host in NATIVE_HOSTS:
                 permit = plan.get("apply_hook", {})
                 if self.host == "codex" and transport == "mcp" and plan.get("approval_source") == "codex_prompt_hook":
                     expected = f"确认 PingCode {batch_id} {plan['digest'][:12]}"
@@ -1033,7 +1117,8 @@ class Workflow:
     def before_write_hook(self, batch_id, index, operation, receipt):
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
-            if not self.valid_plan(plan, "checking"):
+            if (not self.valid_plan(plan, "checking")
+                    or (self.project_approval and plan.get("approval_source") != "mcp_dialog")):
                 raise WorkflowError("写前 Hook 无法核实已确认批次或其有效期。")
             body = plan["body"]
             if (index != len(plan["receipts"]) - 1 or body["operations"][index] != operation
