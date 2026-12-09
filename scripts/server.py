@@ -40,9 +40,9 @@ server = FastMCP("pingcode_workflow_mcp", instructions=(
     "or a permission error never authorizes a CLI or browser write. "
     "Read the current task's work items, requirements, releases, "
     "Wiki and test records with read_context. At review, acceptance, release or a material change, "
-    "assess all linked resources. For writes, use prepare_changes, show the whole batch in chat, and call "
-    "review_changes once. It submits the whole batch and a copyable reference in a standard MCP form with "
-    "no input fields. The client decides how to approve it. Do not ask for the client's permission mode "
+    "assess all linked resources. For writes, use prepare_changes and show the batch changes in chat. "
+    "Use the batch ID as the only reference shown to the user. Call review_changes once for the whole batch "
+    "in a standard MCP form with no input fields. The client decides how to approve it. Do not ask for the client's permission mode "
     "or ask the user to enter a confirmation code. If approval fails, report the diagnostic and stop. "
     "Use probe_approval only when diagnosing form delivery. Report individual receipts and reconcile "
     "uncertain outcomes without retrying writes. "
@@ -277,7 +277,7 @@ def read_resource(project: str, session_id: str, kind: str, id: str | None = Non
 @server.tool(annotations=LOCAL)
 def prepare_changes(project: str, session_id: str, changes: list[Change],
                     context: str | None = None) -> dict[str, Any]:
-    """Prepare a shared batch and its copyable reference."""
+    """Prepare a shared batch and return its ID and planned changes for review."""
     return invoke("prepare_changes", project, session_id,
                   lambda engine: engine.prepare([change.model_dump() for change in changes], context))
 
@@ -289,15 +289,16 @@ async def review_changes(ctx: Context, project: str, session_id: str, batch_id: 
     if not dialog["form_advertised"]:
         return {"id": batch_id, "approval": "unavailable", "approval_dialog": dialog}
     preview = invoke("review_changes", project, session_id, lambda engine: engine.review_preview(batch_id))
-    message = ("核对并批准本批 PingCode 变更。批次确认行可复制留档，无需输入。\n"
-               + json.dumps(preview, ensure_ascii=False, indent=2))
+    confirmation = preview.pop("confirmation")
+    message = ("核对并批准本批 PingCode 变更。\n"
+               + json.dumps({"id": batch_id, **preview}, ensure_ascii=False, indent=2))
     status = await request_confirmation(ctx, message,
                                         timeout=max(0, preview["expires"] - time.time()), timeout_status="expired")
     dialog = record_approval(ctx, session_id, status)
     if status != "verified":
         return {"id": batch_id, "approval": status, "approval_dialog": dialog}
     return await asyncio.to_thread(invoke, "review_changes", project, session_id,
-                                   lambda engine: engine.apply_dialog_confirmation(batch_id, preview["confirmation"],
+                                   lambda engine: engine.apply_dialog_confirmation(batch_id, confirmation,
                                                                                    len(preview.get("verified_receipts", []))))
 
 

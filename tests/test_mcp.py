@@ -161,11 +161,11 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                                      env=self.env)
 
     async def accept_review(self, context, request):
-        self.assertIn(self.confirmation_line, request.message)
+        self.assertIn(f'"id": "{self.review_batch_id}"', request.message)
         return ElicitResult(action="accept")
 
     async def approve(self, client, base, plan):
-        self.confirmation_line = plan["confirmation"]
+        self.review_batch_id = plan["id"]
         result = await client.call_tool("review_changes", {**base, "batch_id": plan["id"]})
         self.assertFalse(result.isError, result.content)
         return result.structuredContent
@@ -376,7 +376,6 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(draft.isError, draft.content)
             plan = draft.structuredContent
             self.assertNotIn("review_command", plan)
-            confirmation = plan["confirmation"]
             session = str(uuid4())
             args = {**creator, "session_id": session, "batch_id": plan["id"]}
             refreshed = await client.call_tool("bootstrap", {key: args[key] for key in creator})
@@ -395,8 +394,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             after_review = (await client.call_tool("bootstrap", {key: args[key] for key in creator})).structuredContent
             self.assertEqual(after_review["approval_dialog"]["status"], "verified")
             self.assertEqual(len(prompts), 4)
-            self.assertTrue(all(confirmation in message and '\"title\": \"Before\"' in message
-                                and '\"title\": \"Reviewed idea\"' in message for message in prompts))
+            for message in prompts:
+                self.assertNotIn(plan["confirmation"], message)
+                self.assertNotIn("复制", message)
+                self.assertIn(f'"id": "{plan["id"]}"', message)
+                self.assertIn('"title": "Before"', message)
+                self.assertIn('"title": "Reviewed idea"', message)
             result = await client.call_tool("batch_status", args)
             self.assertFalse(result.isError, result.content)
             status = result.structuredContent["batches"][0]
