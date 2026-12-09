@@ -82,6 +82,10 @@ if not path.exists():
         print("HTTP 404 simulated", file=sys.stderr)
     sys.exit(1)
 record = json.loads(path.read_text())
+if resource == "space" and action == "get" and ident == "new-space":
+    if (directory / "space-create-readback-error").exists():
+        print("HTTP 503 simulated", file=sys.stderr)
+        sys.exit(1)
 if resource == "testcase" and action == "get" and (directory / "testcase-readback-error").exists():
     if (directory / "writes.log").exists():
         print('Error: API returned error status 503: {"code":"READBACK_UNAVAILABLE","request_id":"req-testcase"}',
@@ -154,11 +158,11 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
 
     def approval_server(self):
         return StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")],
-                                     env={**self.env, "PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL": "1"})
+                                     env=self.env)
 
     async def accept_review(self, context, request):
         self.assertIn(self.confirmation_line, request.message)
-        return ElicitResult(action="accept", content={"confirmation": self.confirmation_line})
+        return ElicitResult(action="accept")
 
     async def approve(self, client, base, plan):
         self.confirmation_line = plan["confirmation"]
@@ -339,8 +343,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_project_approval_executes_once_from_the_conversation(self):
         creator = {"project": str(self.project), "session_id": str(uuid4())}
-        params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")],
-                                       env={**self.env, "PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL": "1"})
+        params = self.approval_server()
         responses = iter((
             ElicitResult(action="decline"), ElicitResult(action="cancel"),
             ElicitResult(action="accept", content={"confirmation": "incomplete"}),
@@ -349,14 +352,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
 
         async def present_to_user(context, request):
             self.assertFalse((self.store / "writes.log").exists())
-            self.assertEqual(set(request.requestedSchema), {"type", "properties", "required"})
-            self.assertEqual(request.requestedSchema["required"], ["confirmation"])
-            self.assertEqual(request.requestedSchema["properties"]["confirmation"]["type"], "string")
+            self.assertEqual(request.requestedSchema, {"type": "object", "properties": {}})
             prompts.append(request.message)
-            if len(prompts) == 4:
-                return ElicitResult(action="accept", content={"confirmation": confirmation},
-                                    _meta={"approvals_reviewer": "auto_review"})
-            return next(responses, ElicitResult(action="accept", content={"confirmation": confirmation}))
+            return next(responses, ElicitResult(action="accept", content={},
+                                               _meta={"approvals_reviewer": "auto_review"}))
 
         async with stdio_client(params) as (read, write), ClientSession(
             read, write, elicitation_callback=present_to_user,
@@ -384,7 +383,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(refreshed.structuredContent["approval_dialog"]["status"], "not_checked")
             self.assertIn({"id": plan["id"], "status": "pending"}, refreshed.structuredContent["pending"])
 
-            for expected in ("decline", "cancel", "invalid_response", "automatic_response"):
+            for expected in ("decline", "cancel", "invalid_response"):
                 response = await client.call_tool("review_changes", args)
                 self.assertFalse(response.isError, response.content)
                 self.assertEqual(response.structuredContent["approval"], expected)
@@ -395,7 +394,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(applied.structuredContent["status"], "verified")
             after_review = (await client.call_tool("bootstrap", {key: args[key] for key in creator})).structuredContent
             self.assertEqual(after_review["approval_dialog"]["status"], "verified")
-            self.assertEqual(len(prompts), 5)
+            self.assertEqual(len(prompts), 4)
             self.assertTrue(all(confirmation in message and '\"title\": \"Before\"' in message
                                 and '\"title\": \"Reviewed idea\"' in message for message in prompts))
             result = await client.call_tool("batch_status", args)
@@ -407,55 +406,92 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await client.call_tool("review_changes", args)).isError)
             self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["workitem", "idea"])
 
-    async def test_dialog_approval_requires_a_trusted_form_host(self):
+    async def test_client_without_form_support_cannot_write(self):
         base = {"project": str(self.project), "session_id": str(uuid4())}
-        for trust, can_display, expected in (("0", True, "disabled"), ("1", False, "unsupported")):
-            async def automatic_response(context, request):
-                self.fail("A client capability alone must not select the approval path")
+        params = self.approval_server()
+        params.env = {**self.env, "PINGCODE_WORKFLOW_APPROVAL_MODE": "host"}
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            probe = await client.call_tool("probe_approval", {"session_id": base["session_id"]})
+            self.assertEqual(probe.structuredContent["status"], "unsupported")
+            self.assertFalse(probe.structuredContent["form_advertised"])
+            draft = await client.call_tool("prepare_changes", {**base, "changes": [
+                {"kind": "workitem", "action": "update", "id": "w1", "data": {"title": "Reviewed"}},
+            ]})
+            args = {**base, "batch_id": draft.structuredContent["id"]}
+            result = await client.call_tool("review_changes", args)
+            self.assertEqual(result.structuredContent["approval"], "unavailable")
+            self.assertEqual(result.structuredContent["approval_dialog"], probe.structuredContent)
+            self.assertFalse((self.store / "writes.log").exists())
+            fallback = await client.call_tool("authorization_guide", {
+                "site": "https://tenant.pingcode.com", "open_page": True,
+            })
+            self.assertEqual(fallback.structuredContent["authorization_page"], "link_only")
 
-            params = StdioServerParameters(command=sys.executable, args=[str(SCRIPTS / "server.py")],
-                                           env={**self.env, "PINGCODE_WORKFLOW_TRUST_HOST_APPROVAL": trust})
-            options = {"elicitation_callback": automatic_response} if can_display else {}
-            async with stdio_client(params) as (read, write), ClientSession(read, write, **options) as client:
-                await client.initialize()
-                probe = await client.call_tool("probe_approval", {"session_id": base["session_id"]})
-                self.assertFalse(probe.isError, probe.content)
-                self.assertEqual(probe.structuredContent["status"], expected)
-                self.assertEqual(probe.structuredContent["trusted"], trust == "1")
-                self.assertEqual(probe.structuredContent["form_advertised"], can_display)
-                draft = await client.call_tool("prepare_changes", {**base, "changes": [
-                    {"kind": "workitem", "action": "update", "id": "w1", "data": {"title": "Reviewed"}},
-                ]})
-                args = {**base, "batch_id": draft.structuredContent["id"]}
-                result = await client.call_tool("review_changes", args)
-                self.assertFalse(result.isError, result.content)
-                self.assertEqual(result.structuredContent["approval"], "unavailable")
-                self.assertEqual(result.structuredContent["approval_dialog"], probe.structuredContent)
-                self.assertFalse((self.store / "writes.log").exists())
-                if not can_display:
-                    fallback = await client.call_tool("authorization_guide", {
-                        "site": "https://tenant.pingcode.com", "open_page": True,
-                    })
-                    self.assertEqual(fallback.structuredContent["authorization_page"], "link_only")
+    async def test_cleanup_resumes_after_a_new_approval_without_repeating_creation(self):
+        base = {"project": str(self.project), "session_id": str(uuid4())}
+        changes = [
+            {"kind": "wiki-space", "action": "create", "data": {"name": "Temporary", "identifier": "MCP_RESUME",
+                                                                 "scope_type": "user", "visibility": "private"}},
+            {"kind": "wiki-space", "action": "delete_created", "data": {}},
+        ]
+        prompts = []
+
+        async def present_form(context, request):
+            self.assertEqual(request.requestedSchema, {"type": "object", "properties": {}})
+            prompts.append(json.loads(request.message.split("\n", 1)[1]))
+            return ElicitResult(action="decline" if len(prompts) == 2 else "accept")
+
+        async with stdio_client(self.approval_server()) as (read, write), ClientSession(
+            read, write, elicitation_callback=present_form
+        ) as client:
+            await client.initialize()
+            draft = await client.call_tool("prepare_changes", {**base, "changes": changes})
+            self.assertFalse(draft.isError, draft.content)
+            batch = {**base, "batch_id": draft.structuredContent["id"]}
+            fault = self.store / "space-create-readback-error"
+            fault.touch()
+            paused = await client.call_tool("review_changes", batch)
+            self.assertEqual(paused.structuredContent["status"], "sent")
+            fault.unlink()
+
+            waiting_for_readback = await client.call_tool("review_changes", batch)
+            self.assertTrue(waiting_for_readback.isError, waiting_for_readback.content)
+            checked = await client.call_tool("reconcile_batch", batch)
+            report = checked.structuredContent["batches"][0]
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["receipts"][0]["id"], "new-space")
+            self.assertEqual([op["action"] for op in report["unattempted"]], ["delete_created"])
+
+            declined = await client.call_tool("review_changes", batch)
+            self.assertEqual(declined.structuredContent["approval"], "decline")
+            self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["space-create"])
+            cleaned = await client.call_tool("review_changes", batch)
+            self.assertFalse(cleaned.isError, cleaned.content)
+            report = cleaned.structuredContent
+            self.assertEqual(report["status"], "verified")
+            self.assertEqual([row["id"] for row in report["receipts"]], ["new-space", "new-space"])
+            self.assertEqual([row["write_hook"] for row in report["receipts"]], ["passed", "passed"])
+            self.assertTrue((await client.call_tool("review_changes", batch)).isError)
+        self.assertEqual((self.store / "writes.log").read_text().splitlines(), ["space-create", "space-delete new-space"])
+        self.assertEqual([[op["action"] for op in form["operations"]] for form in prompts],
+                         [["create", "delete_created"], ["delete_created"], ["delete_created"]])
+        self.assertEqual([form["operations"][0]["id"] for form in prompts[1:]], ["new-space", "new-space"])
 
     async def test_approval_probe_reports_actual_round_trip_without_touching_pingcode(self):
         base = {"project": str(self.directory / "unbound"), "session_id": str(uuid4())}
-        replies = iter(("decline", "cancel", "host_error", "automatic_response", "invalid_response", "verified"))
+        replies = iter(("decline", "cancel", "host_error", "invalid_response", "verified"))
 
         async def present_form(context, request):
-            self.assertEqual(request.requestedSchema["required"], ["confirmation"])
+            self.assertEqual(request.requestedSchema, {"type": "object", "properties": {}})
             self.assertIn("不会读取或修改 PingCode", request.message)
             self.assertNotIn("w1", request.message)
-            code = request.message.splitlines()[-1]
-            self.assertTrue(code.startswith("检查 PingCode "))
             reply = next(replies)
             if reply in {"decline", "cancel"}:
                 return ElicitResult(action=reply)
             if reply == "host_error":
                 return ErrorData(code=-32601, message="method not routed")
-            meta = {"approvals_reviewer": "auto_review"} if reply == "automatic_response" else None
-            return ElicitResult(action="accept", content={"confirmation": "wrong" if reply == "invalid_response" else code},
-                                _meta=meta)
+            return ElicitResult(action="accept", content={"unexpected": True} if reply == "invalid_response" else {})
 
         before = sorted(path.relative_to(self.store) for path in self.store.rglob("*"))
         params = self.approval_server()
@@ -469,7 +505,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(start["form_advertised"])
                 if round_number == 2:
                     break
-                for expected in ("decline", "cancel", "host_error", "automatic_response", "invalid_response", "verified"):
+                for expected in ("decline", "cancel", "host_error", "invalid_response", "verified"):
                     with self.subTest(expected=expected):
                         result = await client.call_tool("probe_approval", {"session_id": base["session_id"]})
                         self.assertFalse(result.isError, result.content)

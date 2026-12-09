@@ -130,7 +130,7 @@ CREATE_PARENTS = {"workitem": "project", "idea": "product", "ticket": "product",
                   "wiki-page": "wiki-space", "testcase": "test-library"}
 STATE_MODULES = {"workitem": ("pjm", "workitem", True),
                  "idea": ("ship", "idea", False), "ticket": ("ship", "ticket", False)}
-APPROVAL_VERSION = 5
+APPROVAL_VERSION = 6
 CONFIRMATION = re.compile(r"确认 PingCode ([0-9a-f]{16}) ([0-9a-f]{12})")
 CONTEXT_LIMIT = 24
 CONTEXT_LINKS = {
@@ -841,11 +841,10 @@ class Workflow:
             state.setdefault("batches", {})[batch_id] = {
                 "status": "pending", "body": body, "digest": signature, "created_at": time.time_ns(),
             }
+        preview = {"id": batch_id, "expires": body["expires"], "base_url": config["base_url"],
+                   "context": context, "operations": operations}
         confirmation = f"确认 PingCode {batch_id} {signature[:12]}"
-        return {"id": batch_id, "confirmation": confirmation,
-                "confirmation_markdown": f"```text\n{confirmation}\n```",
-                "expires": body["expires"], "base_url": config["base_url"], "context": context,
-                "operations": operations}
+        return {**preview, "confirmation": confirmation, "confirmation_markdown": f"```text\n{confirmation}\n```"}
 
     def review_preview(self, batch_id):
         with self.transaction(save=False) as state:
@@ -853,19 +852,21 @@ class Workflow:
             resume = self.can_resume_cleanup(plan)
             if not (resume or self.valid_plan(plan, "pending")):
                 raise WorkflowError("没有可审核的、在有效期内的批次。请先查看批次状态。")
-            start = len(plan["receipts"]) if resume else 0
+            receipts = plan["receipts"] if resume else []
+            operations = plan["body"]["operations"][len(receipts):]
+            if resume and operations[0]["action"] == "delete_created":
+                operations = [{**operations[0], "id": receipts[-1]["id"]}]
             return {"project": str(self.root), "base_url": self.config()["base_url"],
-                    "operations": plan["body"]["operations"][start:],
-                    **({"verified_receipts": plan["receipts"]} if resume else {}),
+                    "operations": operations, **({"verified_receipts": receipts} if resume else {}),
                     "expires": plan["body"]["expires"],
                     "confirmation": f"确认 PingCode {batch_id} {plan['digest'][:12]}"}
 
-    def apply_dialog_confirmation(self, batch_id, prompt):
+    def apply_dialog_confirmation(self, batch_id, prompt, reviewed_count=None):
         match = CONFIRMATION.fullmatch(prompt.strip())
         if match is None or match[1] != batch_id:
             raise WorkflowError("没有收到匹配本批次的对话确认。")
         with self.lock("execution", blocking=False):
-            return self.apply_approved(batch_id, match[2])
+            return self.apply_approved(batch_id, match[2], reviewed_count)
 
     def valid_plan(self, plan, status):
         return (plan is not None and plan["status"] == status and digest(plan["body"]) == plan["digest"]
@@ -893,18 +894,20 @@ class Workflow:
                 return False
         return True
 
-    def apply_approved(self, batch_id, confirmation_digest):
+    def apply_approved(self, batch_id, confirmation_digest, reviewed_count):
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
             resume = self.can_resume_cleanup(plan)
             if (not (resume or self.valid_plan(plan, "pending"))
                     or confirmation_digest != plan["digest"][:12]):
                 raise WorkflowError("批次确认不匹配、已处理或已过期。请先查看批次状态。")
-            plan["approval_source"] = "mcp_dialog"
+            start = len(plan["receipts"]) if resume else 0
+            if reviewed_count is not None and reviewed_count != start:
+                raise WorkflowError("审批期间批次执行进度已变化，请先核对回执和剩余动作。")
+            plan["approval_source"] = "mcp_form"
             plan["status"] = "running"
             if not resume:
                 plan["receipts"] = []
-            start = len(plan["receipts"])
         for index, item in enumerate(plan["body"]["operations"][start:], start=start):
             receipt = {key: item[key] for key in ("kind", "action", "id")}
             if time.time() > plan["body"]["expires"]:
@@ -934,7 +937,7 @@ class Workflow:
         with self.transaction() as state:
             plan = state.get("batches", {}).get(batch_id)
             if (not self.valid_plan(plan, "checking")
-                    or plan.get("approval_source") != "mcp_dialog"):
+                    or plan.get("approval_source") != "mcp_form"):
                 raise WorkflowError("写前 Hook 无法核实已确认批次或其有效期。")
             body = plan["body"]
             if (index != len(plan["receipts"]) - 1 or body["operations"][index] != operation
